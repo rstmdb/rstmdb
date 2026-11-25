@@ -14,7 +14,7 @@ Overview of rstmdb client libraries and protocol integration options.
 
 ```toml
 [dependencies]
-rstmdb-client = "0.1"
+rstmdb-client = "0.3"
 ```
 
 [Full documentation →](./rust)
@@ -35,6 +35,8 @@ Features:
 
 [PyPI Package →](https://pypi.org/project/rstmdb/)
 
+[Full documentation →](./python)
+
 ### Node.js/TypeScript Client
 
 **Status:** ✅ Available
@@ -50,6 +52,8 @@ Features:
 - Connection pooling
 
 [npm Package →](https://www.npmjs.com/package/@rstmdb/client)
+
+[Full documentation →](./typescript)
 
 ### Go Client
 
