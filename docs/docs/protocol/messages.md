@@ -421,6 +421,13 @@ Sent asynchronously for active subscriptions. Event fields are **top-level** (no
 
 - Batch operations array field is `ops` (not `operations`).
 - Max ops per batch: 100 (server default).
+- `"mode": "atomic"` validates every op up front before applying any, then
+  applies them in order under a write gate (not crash-atomic: each op writes
+  its own WAL record, so a WAL I/O error or crash mid-commit can leave a
+  prefix, and readers/replicas see entries as they are written); only
+  `PUT_MACHINE`, `CREATE_INSTANCE`, `APPLY_EVENT` and `DELETE_INSTANCE` are
+  allowed (read ops such as `GET_INSTANCE` and `LIST_INSTANCES` are rejected).
+  `"mode": "best_effort"` applies each op on its own and reports per-op results.
 
 ## Request ID Requirements
 
