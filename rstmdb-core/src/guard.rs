@@ -53,9 +53,47 @@ pub enum GuardExpr {
     Not(Box<GuardExpr>),
 }
 
+/// Controls how guard string literals and field paths are validated at parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuardParseMode {
+    /// Strict validation for incoming `PUT_MACHINE` definitions (JSON escape decoding).
+    #[default]
+    Strict,
+    /// Legacy pre-upgrade parsing for persisted `machines.json` and WAL replay:
+    /// preserves literal backslashes inside quoted string literals without JSON unescaping.
+    Legacy,
+}
+
+impl GuardParseMode {
+    /// Maps a persisted `guard_syntax` field to its [`GuardParseMode`].
+    ///
+    /// `0` (or an omitted field in pre-upgrade records) maps to [`GuardParseMode::Legacy`];
+    /// any non-zero value maps to [`GuardParseMode::Strict`].
+    pub const fn from_guard_syntax(guard_syntax: u8) -> Self {
+        if guard_syntax == rstmdb_wal::GUARD_SYNTAX_LEGACY {
+            Self::Legacy
+        } else {
+            Self::Strict
+        }
+    }
+
+    /// Returns the persisted `guard_syntax` value for this parse mode.
+    pub const fn to_guard_syntax(self) -> u8 {
+        match self {
+            Self::Legacy => rstmdb_wal::GUARD_SYNTAX_LEGACY,
+            Self::Strict => rstmdb_wal::GUARD_SYNTAX_STRICT,
+        }
+    }
+}
+
 impl GuardExpr {
-    /// Parses a guard expression from a string.
+    /// Parses a guard expression from a string using strict (`PUT_MACHINE`) validation.
     pub fn parse(s: &str) -> Result<Self, CoreError> {
+        Self::parse_with_mode(s, GuardParseMode::Strict)
+    }
+
+    /// Parses a guard expression using an explicit [`GuardParseMode`].
+    pub fn parse_with_mode(s: &str, mode: GuardParseMode) -> Result<Self, CoreError> {
         let s = s.trim();
         if s.is_empty() {
             return Err(CoreError::InvalidGuard {
@@ -63,7 +101,7 @@ impl GuardExpr {
             });
         }
 
-        Parser::new(s).parse_expr()
+        Parser::with_mode(s, mode).parse_expr()
     }
 
     /// Evaluates the guard against a context.
@@ -160,11 +198,21 @@ fn as_f64(value: &Value) -> Option<f64> {
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    mode: GuardParseMode,
 }
 
 impl<'a> Parser<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self::with_mode(input, GuardParseMode::Strict)
+    }
+
+    fn with_mode(input: &'a str, mode: GuardParseMode) -> Self {
+        Self {
+            input,
+            pos: 0,
+            mode,
+        }
     }
 
     fn parse_expr(&mut self) -> Result<GuardExpr, CoreError> {
@@ -352,14 +400,25 @@ impl<'a> Parser<'a> {
                 reason: "expected string".to_string(),
             });
         }
+        let quote_start = self.pos;
         self.pos += 1;
+        let content_start = self.pos;
 
-        let start = self.pos;
         while let Some(c) = self.peek_char() {
             if c == '"' {
-                let s = self.slice(start..self.pos)?;
+                let value = match self.mode {
+                    GuardParseMode::Strict => {
+                        let raw = self.slice(quote_start..self.pos + 1)?;
+                        serde_json::from_str::<String>(raw).map_err(|e| {
+                            CoreError::InvalidGuard {
+                                reason: format!("invalid string literal: {}", e),
+                            }
+                        })?
+                    }
+                    GuardParseMode::Legacy => self.slice(content_start..self.pos)?.to_string(),
+                };
                 self.pos += 1;
-                return Ok(Value::String(s.to_string()));
+                return Ok(Value::String(value));
             }
             if c == '\\' {
                 // skip the backslash, then the escaped char by its width, so a
@@ -507,13 +566,41 @@ mod tests {
         let guard = GuardExpr::parse("ctx.a\u{00A0}==\u{00A0}1").unwrap();
         assert!(guard.evaluate(&json!({ "a": 1 })));
         assert!(!guard.evaluate(&json!({ "a": 2 })));
-        // Multi-byte char after backslash escape does not land mid-char:
-        let guard = GuardExpr::parse("ctx.s == \"a\\éb\"").unwrap();
+        // Multi-byte char after backslash escape does not land mid-char;
+        // unrecognized escapes fail loudly without panicking.
+        assert!(matches!(
+            GuardExpr::parse("ctx.s == \"a\\éb\""),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        assert!(matches!(
+            GuardExpr::parse("ctx.s == \"a\\🎉b\""),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        // Valid escaped backslash followed by multi-byte char decodes properly:
+        let guard = GuardExpr::parse("ctx.s == \"a\\\\éb\"").unwrap();
         assert!(guard.evaluate(&json!({ "s": "a\\éb" })));
-        let guard = GuardExpr::parse("ctx.s == \"a\\🎉b\"").unwrap();
+        let guard = GuardExpr::parse("ctx.s == \"a\\\\🎉b\"").unwrap();
         assert!(guard.evaluate(&json!({ "s": "a\\🎉b" })));
         // Trailing backslash at EOF is rejected cleanly without panicking:
         assert!(GuardExpr::parse("ctx.s == \"abc\\").is_err());
+    }
+
+    #[test]
+    fn test_string_literal_escape_decoding() {
+        let guard = GuardExpr::parse(r#"ctx.s == "a\"b\\c\nd\te""#).unwrap();
+        assert!(guard.evaluate(&json!({ "s": "a\"b\\c\nd\te" })));
+
+        let guard = GuardExpr::parse(r#"ctx.s == "caf\u00E9""#).unwrap();
+        assert!(guard.evaluate(&json!({ "s": "café" })));
+
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.s == "\q""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.s == "\u12""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
     }
 
     #[test]
@@ -794,5 +881,28 @@ mod tests {
         let guard = GuardExpr::parse("!(ctx.amount > 100)").unwrap();
         assert!(guard.evaluate(&json!({"amount": 50})));
         assert!(!guard.evaluate(&json!({"amount": 150})));
+    }
+
+    #[test]
+    fn test_legacy_mode_preserves_raw_backslashes() {
+        // Legacy mode preserves pre-upgrade literal backslash semantics
+        // so stored machines.json and WAL definitions never break or change meaning.
+        let win_path =
+            GuardExpr::parse_with_mode(r#"ctx.path == "C:\dir""#, GuardParseMode::Legacy)
+                .expect("legacy mode accepts unescaped backslash");
+        assert!(win_path.evaluate(&json!({ "path": r"C:\dir" })));
+
+        let raw_esc = GuardExpr::parse_with_mode(r#"ctx.s == "a\nb""#, GuardParseMode::Legacy)
+            .expect("legacy mode preserves raw \\n");
+        assert!(raw_esc.evaluate(&json!({ "s": r"a\nb" })));
+        assert!(!raw_esc.evaluate(&json!({ "s": "a\nb" })));
+
+        // Strict mode rejects invalid escapes and decodes \n to newline.
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.path == "C:\dir""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        let decoded = GuardExpr::parse(r#"ctx.s == "a\nb""#).unwrap();
+        assert!(decoded.evaluate(&json!({ "s": "a\nb" })));
     }
 }

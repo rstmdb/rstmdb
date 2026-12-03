@@ -168,7 +168,7 @@ impl Wal {
     /// # Examples
     ///
     /// ```
-    /// use rstmdb_wal::{Wal, WalConfig, WalEntry, FsyncPolicy};
+    /// use rstmdb_wal::{Wal, WalConfig, WalEntry, FsyncPolicy, GUARD_SYNTAX_STRICT};
     ///
     /// let dir = tempfile::TempDir::new().unwrap();
     /// let wal = Wal::open(
@@ -181,6 +181,7 @@ impl Wal {
     ///     version: 1,
     ///     definition_hash: "abc".into(),
     ///     definition: serde_json::json!({}),
+    ///     guard_syntax: GUARD_SYNTAX_STRICT,
     /// };
     /// let (sequence, offset) = wal.append(&entry).unwrap();
     /// assert_eq!(sequence, 1);

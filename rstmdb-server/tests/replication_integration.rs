@@ -10,7 +10,7 @@ use rstmdb_server::auth::TokenValidator;
 use rstmdb_server::config::{ReplicationConfig, ReplicationMode, ReplicationRole};
 use rstmdb_server::handler::CommandHandler;
 use rstmdb_server::session::Session;
-use rstmdb_wal::{FsyncPolicy, WalConfig, WalEntry};
+use rstmdb_wal::{FsyncPolicy, WalConfig, WalEntry, GUARD_SYNTAX_STRICT};
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -215,6 +215,7 @@ fn test_replica_rejects_all_writes() {
                 version: 1,
                 definition_hash: "abc".to_string(),
                 definition: sample_definition(),
+                guard_syntax: GUARD_SYNTAX_STRICT,
             },
         )
         .unwrap();
@@ -476,6 +477,7 @@ fn test_replicated_data_survives_restart() {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -666,6 +668,7 @@ fn test_replica_serves_all_read_operations() {
                 version: 1,
                 definition_hash: "abc".to_string(),
                 definition: sample_definition(),
+                guard_syntax: GUARD_SYNTAX_STRICT,
             },
         )
         .unwrap();
@@ -1036,6 +1039,7 @@ fn test_replica_handler_full_session_lifecycle() {
                 version: 1,
                 definition_hash: "abc".to_string(),
                 definition: sample_definition(),
+                guard_syntax: GUARD_SYNTAX_STRICT,
             },
         )
         .unwrap();

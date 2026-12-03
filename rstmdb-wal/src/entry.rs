@@ -226,6 +226,16 @@ impl WalRecord {
     }
 }
 
+/// Guard literal syntax version for pre-upgrade definitions (raw slice inside quotes).
+pub const GUARD_SYNTAX_LEGACY: u8 = 0;
+
+/// Guard literal syntax version for JSON-decoded guard string literals.
+pub const GUARD_SYNTAX_STRICT: u8 = 1;
+
+fn is_legacy_guard_syntax(v: &u8) -> bool {
+    *v == GUARD_SYNTAX_LEGACY
+}
+
 /// Typed WAL entry with deserialized payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -237,6 +247,9 @@ pub enum WalEntry {
         /// The full definition JSON for replay.
         #[serde(default)]
         definition: serde_json::Value,
+        /// Guard literal syntax version (`0` / omitted = legacy raw slices, `>= 1` = strict JSON escape decoding).
+        #[serde(default, skip_serializing_if = "is_legacy_guard_syntax")]
+        guard_syntax: u8,
     },
     CreateInstance {
         instance_id: String,
@@ -464,6 +477,7 @@ mod tests {
             version: 1,
             definition_hash: "hash".to_string(),
             definition: serde_json::json!({"states": ["init"], "initial": "init"}),
+            guard_syntax: GUARD_SYNTAX_STRICT,
         };
         assert_eq!(put_machine.entry_type(), WalEntryType::PutMachine);
         assert!(put_machine.instance_id().is_none());
@@ -500,5 +514,36 @@ mod tests {
         let checkpoint = WalEntry::Checkpoint { timestamp: 12345 };
         assert_eq!(checkpoint.entry_type(), WalEntryType::Checkpoint);
         assert!(checkpoint.instance_id().is_none());
+    }
+
+    #[test]
+    fn test_put_machine_guard_syntax_serialization() {
+        let legacy_json = r#"{"type":"put_machine","machine":"m","version":1,"definition_hash":"h","definition":{}}"#;
+        let legacy: WalEntry = serde_json::from_str(legacy_json).unwrap();
+        match &legacy {
+            WalEntry::PutMachine { guard_syntax, .. } => {
+                assert_eq!(*guard_syntax, GUARD_SYNTAX_LEGACY);
+            }
+            other => panic!("expected PutMachine, got {:?}", other),
+        }
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!reserialized.contains("guard_syntax"));
+
+        let strict = WalEntry::PutMachine {
+            machine: "m".to_string(),
+            version: 1,
+            definition_hash: "h".to_string(),
+            definition: serde_json::json!({}),
+            guard_syntax: GUARD_SYNTAX_STRICT,
+        };
+        let strict_json = serde_json::to_string(&strict).unwrap();
+        assert!(strict_json.contains("\"guard_syntax\":1"));
+        let roundtrip: WalEntry = serde_json::from_str(&strict_json).unwrap();
+        match roundtrip {
+            WalEntry::PutMachine { guard_syntax, .. } => {
+                assert_eq!(guard_syntax, GUARD_SYNTAX_STRICT);
+            }
+            other => panic!("expected PutMachine, got {:?}", other),
+        }
     }
 }

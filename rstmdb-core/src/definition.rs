@@ -15,7 +15,7 @@
 //! ```
 
 use crate::error::CoreError;
-use crate::guard::GuardExpr;
+use crate::guard::{GuardExpr, GuardParseMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -142,6 +142,9 @@ pub struct MachineDefinition {
 
     /// Hash of the definition for integrity checks.
     pub checksum: String,
+
+    /// Guard parse mode recorded when this definition was accepted/loaded.
+    guard_parse_mode: GuardParseMode,
 }
 
 impl MachineDefinition {
@@ -171,15 +174,35 @@ impl MachineDefinition {
         version: u32,
         json: &serde_json::Value,
     ) -> Result<Self, CoreError> {
-        let raw: MachineDefinitionRaw = serde_json::from_value(json.clone())?;
-        Self::from_raw(name, version, raw)
+        Self::from_json_with_mode(name, version, json, GuardParseMode::Strict)
     }
 
-    /// Creates a machine definition from raw parts.
+    /// Parses a machine definition using an explicit [`GuardParseMode`].
+    pub fn from_json_with_mode(
+        name: impl Into<String>,
+        version: u32,
+        json: &serde_json::Value,
+        mode: GuardParseMode,
+    ) -> Result<Self, CoreError> {
+        let raw: MachineDefinitionRaw = serde_json::from_value(json.clone())?;
+        Self::from_raw_with_mode(name, version, raw, mode)
+    }
+
+    /// Creates a machine definition from raw parts using strict guard validation.
     pub fn from_raw(
         name: impl Into<String>,
         version: u32,
         raw: MachineDefinitionRaw,
+    ) -> Result<Self, CoreError> {
+        Self::from_raw_with_mode(name, version, raw, GuardParseMode::Strict)
+    }
+
+    /// Creates a machine definition from raw parts using an explicit [`GuardParseMode`].
+    pub fn from_raw_with_mode(
+        name: impl Into<String>,
+        version: u32,
+        raw: MachineDefinitionRaw,
+        mode: GuardParseMode,
     ) -> Result<Self, CoreError> {
         let name = name.into();
 
@@ -206,7 +229,17 @@ impl MachineDefinition {
 
             // Parse guard if present
             let guard = if let Some(guard_str) = &t.guard {
-                Some(GuardExpr::parse(guard_str)?)
+                Some(
+                    GuardExpr::parse_with_mode(guard_str, mode).map_err(|e| match e {
+                        CoreError::InvalidGuard { reason } => CoreError::InvalidGuard {
+                            reason: format!(
+                                "machine '{}:{}' guard '{}': {}",
+                                name, version, guard_str, reason
+                            ),
+                        },
+                        other => other,
+                    })?,
+                )
             } else {
                 None
             };
@@ -246,7 +279,18 @@ impl MachineDefinition {
             transitions,
             raw,
             checksum,
+            guard_parse_mode: mode,
         })
+    }
+
+    /// Returns the [`GuardParseMode`] associated with this definition.
+    pub fn guard_parse_mode(&self) -> GuardParseMode {
+        self.guard_parse_mode
+    }
+
+    /// Returns the persisted `guard_syntax` version for this definition.
+    pub fn guard_syntax(&self) -> u8 {
+        self.guard_parse_mode.to_guard_syntax()
     }
 
     /// Looks up a transition for the given state and event.
