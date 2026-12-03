@@ -1417,6 +1417,22 @@ fn resolve_transition(
             event: event.to_string(),
         })?;
 
+    // Strict guard mode: a missing field fails closed before evaluation, so it can never
+    // make a negated guard or an inequality pass.
+    if definition.strict_guards() {
+        if let Some(path) = guard.and_then(|g| g.first_missing_path(ctx)) {
+            return Err(CoreError::GuardUnknown {
+                path: format!("ctx.{}", path),
+                reason: format!(
+                    "strict_guards: transition '{}' -> '{}' on event '{}'",
+                    state,
+                    to_state.as_str(),
+                    event
+                ),
+            });
+        }
+    }
+
     if !GuardEvaluator::evaluate_opt(guard, ctx) {
         return Err(CoreError::GuardFailed {
             reason: format!(
@@ -2090,6 +2106,198 @@ mod tests {
             .apply_event("i-2", "SHIP", json!({}), None, None, None, None)
             .unwrap();
         assert_eq!(result.to_state, "shipped");
+    }
+
+    fn gate_definition(strict: bool) -> Value {
+        let mut def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [
+                {"from": "open", "event": "CLOSE", "to": "done", "guard": "!ctx.blocked"},
+                {"from": "open", "event": "ACCEPT", "to": "done", "guard": "ctx.status != \"rejected\""}
+            ]
+        });
+        if strict {
+            def["strict_guards"] = json!(true);
+        }
+        def
+    }
+
+    #[test]
+    fn test_strict_guards_reject_missing_negated_field() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({"other": 1}), None)
+            .unwrap();
+        let before = engine.get_instance("g-1").unwrap();
+        let wal_seq_before = engine.wal().next_sequence();
+
+        let err = engine
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap_err();
+        match &err {
+            CoreError::GuardUnknown { path, .. } => assert_eq!(path, "ctx.blocked"),
+            other => panic!("expected GuardUnknown, got {:?}", other),
+        }
+        assert_eq!(err.error_code(), "GUARD_UNKNOWN");
+        assert!(err.to_string().contains("ctx.blocked"));
+
+        let after = engine.get_instance("g-1").unwrap();
+        assert_eq!(after.state, "open");
+        assert_eq!(after.ctx, before.ctx);
+        assert_eq!(after.last_wal_offset, before.last_wal_offset);
+        assert_eq!(engine.wal().next_sequence(), wal_seq_before);
+    }
+
+    #[test]
+    fn test_strict_guards_reject_missing_field_in_inequality() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+
+        let err = engine
+            .apply_event("g-1", "ACCEPT", json!({}), None, None, None, None)
+            .unwrap_err();
+        match &err {
+            CoreError::GuardUnknown { path, .. } => assert_eq!(path, "ctx.status"),
+            other => panic!("expected GuardUnknown, got {:?}", other),
+        }
+        assert_eq!(engine.get_instance("g-1").unwrap().state, "open");
+    }
+
+    #[test]
+    fn test_strict_guards_evaluate_present_fields_normally() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+
+        // Present and true: the negated guard fails the ordinary way.
+        engine
+            .create_instance("g-1", "gate", 1, json!({"blocked": true}), None)
+            .unwrap();
+        let result = engine.apply_event("g-1", "CLOSE", json!({}), None, None, None, None);
+        assert!(matches!(result, Err(CoreError::GuardFailed { .. })));
+
+        // Present and false: passes.
+        engine
+            .create_instance("g-2", "gate", 1, json!({"blocked": false}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-2", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+
+        // Present with an explicit null is a present field, not a missing one.
+        engine
+            .create_instance("g-3", "gate", 1, json!({"blocked": null}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-3", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+    }
+
+    #[test]
+    fn test_lenient_guards_keep_missing_field_as_null() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(false))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+    }
+
+    #[test]
+    fn test_strict_guards_survive_wal_replay() {
+        let dir = TempDir::new().unwrap();
+        let config = || {
+            WalConfig::new(dir.path())
+                .with_segment_size(4096)
+                .with_fsync_policy(FsyncPolicy::EveryWrite)
+        };
+        {
+            let engine = StateMachineEngine::new(config()).unwrap();
+            engine
+                .put_machine("gate", 1, &gate_definition(true))
+                .unwrap();
+            engine
+                .create_instance("g-1", "gate", 1, json!({}), None)
+                .unwrap();
+        }
+
+        let engine = StateMachineEngine::new(config()).unwrap();
+        assert!(engine.get_machine("gate", 1).unwrap().strict_guards());
+        let result = engine.apply_event("g-1", "CLOSE", json!({}), None, None, None, None);
+        assert!(matches!(result, Err(CoreError::GuardUnknown { .. })));
+    }
+
+    #[test]
+    fn test_strict_guards_survive_recovery_state_without_wal() {
+        let (_dir1, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+        let (inst, records) = engine
+            .instances_for_snapshot()
+            .into_iter()
+            .find(|(i, _)| i.id == "g-1")
+            .unwrap();
+        let snapshot = InstanceSnapshot::from_instance(&inst, "s-g1").with_idempotency(records);
+        let machines = engine.machine_records().unwrap();
+        let machines_wal_offset = engine.wal().latest_offset().unwrap().as_u64();
+        drop(engine);
+
+        // Recover into a fresh directory with no PutMachine WAL entries (compacted state).
+        let dir2 = TempDir::new().unwrap();
+        let recovered = reopen_with(
+            &dir2,
+            RecoveryState {
+                machines,
+                snapshots: vec![snapshot],
+                machines_wal_offset,
+            },
+        );
+        assert!(recovered.get_machine("gate", 1).unwrap().strict_guards());
+        let err = recovered
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::GuardUnknown { .. }));
+    }
+
+    #[test]
+    fn test_put_machine_rejects_empty_guard_path_segments() {
+        let (_dir, engine) = test_engine();
+        for bad_guard in ["ctx.a.", "ctx.a..b"] {
+            let def = json!({
+                "states": ["open", "done"],
+                "initial": "open",
+                "strict_guards": true,
+                "transitions": [
+                    {"from": "open", "event": "GO", "to": "done", "guard": bad_guard}
+                ]
+            });
+            let err = engine.put_machine("bad_path", 1, &def).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidGuard { .. }),
+                "expected InvalidGuard for {bad_guard}, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -3276,6 +3484,66 @@ mod tests {
             engine.apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1")),
             Err(CoreError::InstanceNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn test_atomic_batch_strict_guard_unknown_commits_nothing() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-ok", "gate", 1, json!({"blocked": false}), None)
+            .unwrap();
+        let wal_seq_before = engine.wal().next_sequence();
+
+        let err = engine
+            .apply_batch_atomic(&[
+                BatchOp::ApplyEvent {
+                    instance_id: "g-ok".to_string(),
+                    event: "CLOSE".to_string(),
+                    payload: json!({}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "g-missing".to_string(),
+                    machine: "gate".to_string(),
+                    version: 1,
+                    initial_ctx: json!({}),
+                    idempotency_key: None,
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "g-missing".to_string(),
+                    event: "CLOSE".to_string(),
+                    payload: json!({}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+            ])
+            .unwrap_err();
+        match &err {
+            BatchError::Rejected {
+                index: 2,
+                error: CoreError::GuardUnknown { path, .. },
+            } => assert_eq!(path, "ctx.blocked"),
+            other => panic!(
+                "expected BatchError::Rejected(GuardUnknown) at index 2, got {:?}",
+                other
+            ),
+        }
+
+        // Earlier operations in the batch must not commit when strict guard validation fails.
+        assert_eq!(engine.get_instance("g-ok").unwrap().state, "open");
+        assert!(matches!(
+            engine.get_instance("g-missing"),
+            Err(CoreError::InstanceNotFound { .. })
+        ));
+        assert_eq!(engine.wal().next_sequence(), wal_seq_before);
     }
 
     #[test]
