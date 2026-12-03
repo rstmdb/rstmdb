@@ -10,7 +10,7 @@ use rstmdb_wal::{Wal, WalConfig, WalEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -608,24 +608,30 @@ impl StateMachineEngine {
         definition_json: &Value,
     ) -> Result<(String, bool), CoreError> {
         let _write = self.write_gate.read();
+        self.put_machine_unlocked(name, version, definition_json)
+    }
+
+    fn put_machine_unlocked(
+        &self,
+        name: &str,
+        version: u32,
+        definition_json: &Value,
+    ) -> Result<(String, bool), CoreError> {
         let key = (name.to_string(), version);
 
-        // Check if already exists
-        if let Some(existing) = self.definitions.get(&key) {
-            let new_def = MachineDefinition::from_json(name, version, definition_json)?;
-            if existing.checksum == new_def.checksum {
-                // Idempotent success
-                return Ok((existing.checksum.clone(), false));
-            } else {
-                return Err(CoreError::MachineVersionExists {
-                    machine: name.to_string(),
-                    version,
-                });
-            }
-        }
-
-        // Parse and validate
-        let definition = MachineDefinition::from_json(name, version, definition_json)?;
+        let validated = {
+            let existing = self.definitions.get(&key);
+            validate_put_machine(
+                name,
+                version,
+                definition_json,
+                existing.as_deref().map(Arc::as_ref),
+            )?
+        };
+        let definition = match validated {
+            ValidatedPutMachine::AlreadyExists(checksum) => return Ok((checksum, false)),
+            ValidatedPutMachine::Create(def) => def,
+        };
         let checksum = definition.checksum.clone();
 
         // Write to WAL (include full definition for replay)
@@ -638,7 +644,7 @@ impl StateMachineEngine {
         self.wal.append(&entry)?;
 
         // Store
-        self.definitions.insert(key, Arc::new(definition));
+        self.definitions.insert(key, definition);
 
         Ok((checksum, true))
     }
@@ -728,50 +734,51 @@ impl StateMachineEngine {
         idempotency_key: Option<&str>,
     ) -> Result<(Instance, u64), CoreError> {
         let _write = self.write_gate.read();
-        // The context is always a JSON object; an omitted/null initial_ctx
-        // means `{}` (anything else would make later payload merges no-ops).
-        let initial_ctx = normalize_ctx(initial_ctx).ok_or_else(|| CoreError::InvalidContext {
-            reason: "initial_ctx must be a JSON object".to_string(),
-        })?;
+        self.create_instance_unlocked(instance_id, machine, version, initial_ctx, idempotency_key)
+    }
 
-        // Idempotent retry: the live instance was created by a request with
-        // the same key; reject if machine/version/initial_ctx differs.
-        let create_hash =
-            idempotency_key.map(|_| create_request_fingerprint(machine, version, &initial_ctx));
-        if let (Some(key), Some(incoming_hash)) = (idempotency_key, create_hash.as_deref()) {
-            if let Some(instance_lock) = self.instances.get(instance_id) {
-                let instance = instance_lock.read();
-                if !instance.is_deleted() && instance.create_idempotency_key.as_deref() == Some(key)
-                {
-                    let matches = instance.machine == machine
-                        && instance.version == version
-                        && instance
-                            .create_request_hash
-                            .as_deref()
-                            .is_none_or(|h| h == incoming_hash);
-                    if matches {
-                        return Ok((instance.clone(), instance.last_wal_offset));
-                    }
-                    return Err(CoreError::IdempotencyConflict {
-                        instance_id: instance_id.to_string(),
-                        key: key.to_string(),
-                    });
+    fn create_instance_unlocked(
+        &self,
+        instance_id: &str,
+        machine: &str,
+        version: u32,
+        initial_ctx: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<(Instance, u64), CoreError> {
+        let validated = {
+            let existing = self.instances.get(instance_id).map(|r| r.read().clone());
+            let existing_state = existing.as_ref().map(|inst| ExistingInstanceMeta {
+                machine: &inst.machine,
+                version: inst.version,
+                deleted: inst.is_deleted(),
+                create_idempotency_key: inst.create_idempotency_key.as_deref(),
+                create_request_hash: inst.create_request_hash.as_deref(),
+            });
+            match validate_create_instance(
+                instance_id,
+                machine,
+                version,
+                initial_ctx,
+                idempotency_key,
+                existing_state.as_ref(),
+                self.allow_instance_recreate,
+            )? {
+                ValidatedCreateInstance::AlreadyCreated => {
+                    let inst = existing.expect("AlreadyCreated requires existing instance");
+                    let offset = inst.last_wal_offset;
+                    return Ok((inst, offset));
                 }
+                ValidatedCreateInstance::Create {
+                    initial_ctx,
+                    create_hash,
+                    recreate_deleted,
+                } => (initial_ctx, create_hash, recreate_deleted),
             }
-        }
+        };
+        let (initial_ctx, create_hash, recreate_deleted) = validated;
 
-        // Check if instance already exists
-        if let Some(existing) = self.instances.get(instance_id) {
-            let is_deleted = existing.read().is_deleted();
-            drop(existing); // Release the map guard before mutating
-
-            if is_deleted && self.allow_instance_recreate {
-                self.instances.remove(instance_id);
-            } else {
-                return Err(CoreError::InstanceExists {
-                    instance_id: instance_id.to_string(),
-                });
-            }
+        if recreate_deleted {
+            self.instances.remove(instance_id);
         }
 
         // Get machine definition
@@ -869,6 +876,28 @@ impl StateMachineEngine {
         idempotency_key: Option<&str>,
     ) -> Result<ApplyResult, CoreError> {
         let _write = self.write_gate.read();
+        self.apply_event_unlocked(
+            instance_id,
+            event,
+            payload,
+            expected_state,
+            expected_wal_offset,
+            event_id,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_event_unlocked(
+        &self,
+        instance_id: &str,
+        event: &str,
+        payload: Value,
+        expected_state: Option<&str>,
+        expected_wal_offset: Option<u64>,
+        event_id: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<ApplyResult, CoreError> {
         // Get instance (with write lock for the duration)
         let instance_lock =
             self.instances
@@ -878,6 +907,14 @@ impl StateMachineEngine {
                 })?;
 
         let mut instance = instance_lock.write();
+
+        // Reject events on deleted instances before consulting the idempotency cache,
+        // matching the wire path (`get_instance`) and atomic batch planning.
+        if instance.is_deleted() {
+            return Err(CoreError::InstanceNotFound {
+                instance_id: instance_id.to_string(),
+            });
+        }
 
         // Check idempotency cache under the instance lock, so two concurrent
         // requests with the same key cannot both apply. A replay with the
@@ -890,16 +927,12 @@ impl StateMachineEngine {
                 .get(instance_id)
                 .and_then(|m| m.get(key).cloned())
             {
-                if cached
-                    .request_hash
-                    .as_deref()
-                    .is_some_and(|recorded| recorded != hash)
-                {
-                    return Err(CoreError::IdempotencyConflict {
-                        instance_id: instance_id.to_string(),
-                        key: key.to_string(),
-                    });
-                }
+                check_event_idempotency_hash(
+                    instance_id,
+                    key,
+                    cached.request_hash.as_deref(),
+                    hash,
+                )?;
                 return Ok(ApplyResult {
                     applied: false,
                     ..cached.result
@@ -907,56 +940,19 @@ impl StateMachineEngine {
             }
         }
 
-        // Reject events on deleted instances
-        if instance.is_deleted() {
-            return Err(CoreError::InstanceNotFound {
-                instance_id: instance_id.to_string(),
-            });
-        }
-
-        // Check expected state
-        if let Some(expected) = expected_state {
-            if instance.state != expected {
-                return Err(CoreError::StateConflict {
-                    expected: expected.to_string(),
-                    actual: instance.state.clone(),
-                });
-            }
-        }
-
-        // Check expected WAL offset
-        if let Some(expected) = expected_wal_offset {
-            if instance.last_wal_offset != expected {
-                return Err(CoreError::WalOffsetConflict {
-                    expected,
-                    actual: instance.last_wal_offset,
-                });
-            }
-        }
+        // Check expected state and WAL offset
+        check_expectations(
+            &instance.state,
+            instance.last_wal_offset,
+            expected_state,
+            expected_wal_offset,
+        )?;
 
         // Get machine definition
         let definition = self.get_machine(&instance.machine, instance.version)?;
 
-        // Look up transition
-        let current_state = State::from(instance.state.as_str());
-        let (to_state, guard) = definition
-            .get_transition(&current_state, event)
-            .ok_or_else(|| CoreError::InvalidTransition {
-                state: instance.state.clone(),
-                event: event.to_string(),
-            })?;
-
-        // Evaluate guard
-        if !GuardEvaluator::evaluate_opt(guard, &instance.ctx) {
-            return Err(CoreError::GuardFailed {
-                reason: format!(
-                    "guard failed for transition '{}' -> '{}' on event '{}'",
-                    instance.state,
-                    to_state.as_str(),
-                    event
-                ),
-            });
-        }
+        // Look up transition and evaluate guard
+        let to_state = resolve_transition(&definition, &instance.state, &instance.ctx, event)?;
 
         // Merge payload into context
         let new_ctx = merge_ctx(&instance.ctx, &payload);
@@ -1037,6 +1033,14 @@ impl StateMachineEngine {
         idempotency_key: Option<&str>,
     ) -> Result<u64, CoreError> {
         let _write = self.write_gate.read();
+        self.delete_instance_unlocked(instance_id, idempotency_key)
+    }
+
+    fn delete_instance_unlocked(
+        &self,
+        instance_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<u64, CoreError> {
         let instance_lock =
             self.instances
                 .get(instance_id)
@@ -1062,6 +1066,138 @@ impl StateMachineEngine {
         instance.soft_delete(offset.as_u64());
 
         Ok(offset.as_u64())
+    }
+
+    /// Validates a batch of write operations up front, then applies them in order.
+    ///
+    /// Every operation is checked in order against the current engine state plus
+    /// the effects of earlier operations in the same batch while the engine
+    /// write gate is held exclusively. If any validation fails, [`BatchError::Rejected`]
+    /// is returned without writing anything to the WAL or mutating engine state.
+    /// Planned idempotency replays carry their captured outcome directly into
+    /// commit so cache evictions triggered by earlier ops cannot invalidate them.
+    ///
+    /// This mode is not crash-atomic: each committed operation is written as its
+    /// own WAL record, so a WAL I/O failure or process crash mid-commit can leave
+    /// a committed prefix (reported via [`BatchError::CommitFailed`]), and
+    /// replication streams entries as they are appended.
+    pub fn apply_batch_atomic(&self, ops: &[BatchOp]) -> Result<Vec<BatchOpResult>, BatchError> {
+        let _write = self.write_gate.write();
+
+        let mut plan = BatchPlan::new(self);
+        let mut planned_ops = Vec::with_capacity(ops.len());
+        for (index, op) in ops.iter().enumerate() {
+            let planned = plan
+                .check(index, op)
+                .map_err(|error| BatchError::Rejected { index, error })?;
+            planned_ops.push(planned);
+        }
+
+        let mut results = Vec::with_capacity(ops.len());
+        for (index, (op, planned)) in ops.iter().zip(planned_ops).enumerate() {
+            let result = match planned {
+                PlannedOp::Execute => self
+                    .commit_batch_op(op)
+                    .map_err(|error| BatchError::CommitFailed { index, error })?,
+                PlannedOp::ReplayCachedApply {
+                    result,
+                    machine,
+                    version,
+                } => BatchOpResult::ApplyEvent {
+                    result,
+                    machine,
+                    version,
+                },
+                PlannedOp::ReplayBatchApply { source_index } => match &results[source_index] {
+                    BatchOpResult::ApplyEvent {
+                        result,
+                        machine,
+                        version,
+                    } => BatchOpResult::ApplyEvent {
+                        result: ApplyResult {
+                            applied: false,
+                            ..result.clone()
+                        },
+                        machine: machine.clone(),
+                        version: *version,
+                    },
+                    _ => unreachable!("ReplayBatchApply always references an ApplyEvent"),
+                },
+            };
+            results.push(result);
+        }
+        Ok(results)
+    }
+
+    /// Applies one validated batch operation. The caller holds the write gate.
+    fn commit_batch_op(&self, op: &BatchOp) -> Result<BatchOpResult, CoreError> {
+        match op {
+            BatchOp::PutMachine {
+                machine,
+                version,
+                definition,
+            } => {
+                let (checksum, created) =
+                    self.put_machine_unlocked(machine, *version, definition)?;
+                Ok(BatchOpResult::PutMachine { checksum, created })
+            }
+            BatchOp::CreateInstance {
+                instance_id,
+                machine,
+                version,
+                initial_ctx,
+                idempotency_key,
+            } => {
+                let (instance, sequence) = self.create_instance_unlocked(
+                    instance_id,
+                    machine,
+                    *version,
+                    initial_ctx.clone(),
+                    idempotency_key.as_deref(),
+                )?;
+                Ok(BatchOpResult::CreateInstance { instance, sequence })
+            }
+            BatchOp::ApplyEvent {
+                instance_id,
+                event,
+                payload,
+                expected_state,
+                expected_wal_offset,
+                event_id,
+                idempotency_key,
+            } => {
+                let (machine, version) = self
+                    .instances
+                    .get(instance_id)
+                    .map(|r| {
+                        let instance = r.read();
+                        (instance.machine.clone(), instance.version)
+                    })
+                    .unwrap_or_default();
+                let result = self.apply_event_unlocked(
+                    instance_id,
+                    event,
+                    payload.clone(),
+                    expected_state.as_deref(),
+                    *expected_wal_offset,
+                    event_id.as_deref(),
+                    idempotency_key.as_deref(),
+                )?;
+                Ok(BatchOpResult::ApplyEvent {
+                    result,
+                    machine,
+                    version,
+                })
+            }
+            BatchOp::DeleteInstance {
+                instance_id,
+                idempotency_key,
+            } => {
+                let wal_offset =
+                    self.delete_instance_unlocked(instance_id, idempotency_key.as_deref())?;
+                Ok(BatchOpResult::DeleteInstance { wal_offset })
+            }
+        }
     }
 
     // =========================================================================
@@ -1219,6 +1355,538 @@ impl StateMachineEngine {
     pub fn sync(&self) -> Result<(), CoreError> {
         self.wal.sync()?;
         Ok(())
+    }
+}
+
+/// Checks the optimistic-concurrency expectations of an event.
+fn check_expectations(
+    state: &str,
+    last_wal_offset: u64,
+    expected_state: Option<&str>,
+    expected_wal_offset: Option<u64>,
+) -> Result<(), CoreError> {
+    if let Some(expected) = expected_state {
+        if state != expected {
+            return Err(CoreError::StateConflict {
+                expected: expected.to_string(),
+                actual: state.to_string(),
+            });
+        }
+    }
+    if let Some(expected) = expected_wal_offset {
+        if last_wal_offset != expected {
+            return Err(CoreError::WalOffsetConflict {
+                expected,
+                actual: last_wal_offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Looks up the transition for `event` from `state` and evaluates its guard
+/// against `ctx`. Returns the target state.
+fn resolve_transition(
+    definition: &MachineDefinition,
+    state: &str,
+    ctx: &Value,
+    event: &str,
+) -> Result<State, CoreError> {
+    let current_state = State::from(state);
+    let (to_state, guard) = definition
+        .get_transition(&current_state, event)
+        .ok_or_else(|| CoreError::InvalidTransition {
+            state: state.to_string(),
+            event: event.to_string(),
+        })?;
+
+    if !GuardEvaluator::evaluate_opt(guard, ctx) {
+        return Err(CoreError::GuardFailed {
+            reason: format!(
+                "guard failed for transition '{}' -> '{}' on event '{}'",
+                state,
+                to_state.as_str(),
+                event
+            ),
+        });
+    }
+
+    Ok(to_state.clone())
+}
+
+/// One write operation of an atomic batch.
+#[derive(Debug, Clone)]
+pub enum BatchOp {
+    /// Register a machine definition (see [`StateMachineEngine::put_machine`]).
+    PutMachine {
+        machine: String,
+        version: u32,
+        definition: Value,
+    },
+    /// Create an instance (see [`StateMachineEngine::create_instance`]).
+    CreateInstance {
+        instance_id: String,
+        machine: String,
+        version: u32,
+        initial_ctx: Value,
+        idempotency_key: Option<String>,
+    },
+    /// Apply an event (see [`StateMachineEngine::apply_event`]).
+    ///
+    /// An `expected_wal_offset` on an instance that an earlier op of the same
+    /// batch changed always conflicts: its new offset is only assigned at commit.
+    ApplyEvent {
+        instance_id: String,
+        event: String,
+        payload: Value,
+        expected_state: Option<String>,
+        expected_wal_offset: Option<u64>,
+        event_id: Option<String>,
+        idempotency_key: Option<String>,
+    },
+    /// Soft-delete an instance (see [`StateMachineEngine::delete_instance`]).
+    DeleteInstance {
+        instance_id: String,
+        idempotency_key: Option<String>,
+    },
+}
+
+/// Result of one committed atomic batch operation, in the shape the matching
+/// single operation method returns.
+#[derive(Debug, Clone)]
+pub enum BatchOpResult {
+    PutMachine {
+        checksum: String,
+        created: bool,
+    },
+    CreateInstance {
+        instance: Instance,
+        sequence: u64,
+    },
+    ApplyEvent {
+        result: ApplyResult,
+        /// Machine of the instance the event was applied to.
+        machine: String,
+        /// Machine version of the instance the event was applied to.
+        version: u32,
+    },
+    DeleteInstance {
+        wal_offset: u64,
+    },
+}
+
+/// Why an atomic batch did not commit.
+#[derive(Debug)]
+pub enum BatchError {
+    /// Validation rejected the operation at `index`. Nothing was written.
+    Rejected { index: usize, error: CoreError },
+    /// Writing the operation at `index` failed (an I/O error). The `index`
+    /// operations before it are committed.
+    CommitFailed { index: usize, error: CoreError },
+}
+
+impl BatchError {
+    /// Index of the operation that failed.
+    pub fn index(&self) -> usize {
+        match self {
+            BatchError::Rejected { index, .. } | BatchError::CommitFailed { index, .. } => *index,
+        }
+    }
+
+    /// Number of operations that were committed before the failure.
+    pub fn committed(&self) -> usize {
+        match self {
+            BatchError::Rejected { .. } => 0,
+            BatchError::CommitFailed { index, .. } => *index,
+        }
+    }
+
+    /// The error of the failing operation.
+    pub fn error(&self) -> &CoreError {
+        match self {
+            BatchError::Rejected { error, .. } | BatchError::CommitFailed { error, .. } => error,
+        }
+    }
+}
+
+/// An instance as it would be after the batch operations validated so far.
+#[derive(Debug, Clone)]
+struct PlannedInstance {
+    machine: String,
+    version: u32,
+    state: String,
+    ctx: Value,
+    deleted: bool,
+    /// Offset of the instance before this batch (0 if the batch creates it).
+    last_wal_offset: u64,
+    /// True once an earlier op of the batch changed the instance. Its new
+    /// offset is only assigned at commit, so an offset expectation conflicts.
+    changed: bool,
+    create_idempotency_key: Option<String>,
+    create_request_hash: Option<String>,
+}
+
+enum ValidatedPutMachine {
+    AlreadyExists(String),
+    Create(Arc<MachineDefinition>),
+}
+
+fn validate_put_machine(
+    name: &str,
+    version: u32,
+    definition_json: &Value,
+    existing: Option<&MachineDefinition>,
+) -> Result<ValidatedPutMachine, CoreError> {
+    let definition = MachineDefinition::from_json(name, version, definition_json)?;
+    if let Some(existing) = existing {
+        if existing.checksum != definition.checksum {
+            return Err(CoreError::MachineVersionExists {
+                machine: name.to_string(),
+                version,
+            });
+        }
+        return Ok(ValidatedPutMachine::AlreadyExists(
+            existing.checksum.clone(),
+        ));
+    }
+    Ok(ValidatedPutMachine::Create(Arc::new(definition)))
+}
+
+struct ExistingInstanceMeta<'a> {
+    machine: &'a str,
+    version: u32,
+    deleted: bool,
+    create_idempotency_key: Option<&'a str>,
+    create_request_hash: Option<&'a str>,
+}
+
+enum ValidatedCreateInstance {
+    AlreadyCreated,
+    Create {
+        initial_ctx: Value,
+        create_hash: Option<String>,
+        recreate_deleted: bool,
+    },
+}
+
+fn validate_create_instance(
+    instance_id: &str,
+    machine: &str,
+    version: u32,
+    initial_ctx: Value,
+    idempotency_key: Option<&str>,
+    existing: Option<&ExistingInstanceMeta<'_>>,
+    allow_instance_recreate: bool,
+) -> Result<ValidatedCreateInstance, CoreError> {
+    // The context is always a JSON object; an omitted/null initial_ctx
+    // means `{}` (anything else would make later payload merges no-ops).
+    let initial_ctx = normalize_ctx(initial_ctx).ok_or_else(|| CoreError::InvalidContext {
+        reason: "initial_ctx must be a JSON object".to_string(),
+    })?;
+
+    // Idempotent retry: the live instance was created by a request with
+    // the same key; reject if machine/version/initial_ctx differs.
+    let create_hash =
+        idempotency_key.map(|_| create_request_fingerprint(machine, version, &initial_ctx));
+    if let (Some(key), Some(incoming_hash), Some(existing_inst)) =
+        (idempotency_key, create_hash.as_deref(), existing)
+    {
+        if !existing_inst.deleted && existing_inst.create_idempotency_key == Some(key) {
+            let matches = existing_inst.machine == machine
+                && existing_inst.version == version
+                && existing_inst
+                    .create_request_hash
+                    .is_none_or(|h| h == incoming_hash);
+            if matches {
+                return Ok(ValidatedCreateInstance::AlreadyCreated);
+            }
+            return Err(CoreError::IdempotencyConflict {
+                instance_id: instance_id.to_string(),
+                key: key.to_string(),
+            });
+        }
+    }
+
+    let recreate_deleted = match existing {
+        Some(existing_inst) if existing_inst.deleted && allow_instance_recreate => true,
+        Some(_) => {
+            return Err(CoreError::InstanceExists {
+                instance_id: instance_id.to_string(),
+            });
+        }
+        None => false,
+    };
+
+    Ok(ValidatedCreateInstance::Create {
+        initial_ctx,
+        create_hash,
+        recreate_deleted,
+    })
+}
+
+fn check_event_idempotency_hash(
+    instance_id: &str,
+    key: &str,
+    recorded_hash: Option<&str>,
+    incoming_hash: &str,
+) -> Result<(), CoreError> {
+    if recorded_hash.is_some_and(|recorded| recorded != incoming_hash) {
+        return Err(CoreError::IdempotencyConflict {
+            instance_id: instance_id.to_string(),
+            key: key.to_string(),
+        });
+    }
+    Ok(())
+}
+
+enum PlannedOp {
+    Execute,
+    ReplayCachedApply {
+        result: ApplyResult,
+        machine: String,
+        version: u32,
+    },
+    ReplayBatchApply {
+        source_index: usize,
+    },
+}
+
+/// Validation overlay for an atomic batch: the engine state plus the effects
+/// of the operations checked so far. Shares core validation helpers with the
+/// single-op paths without mutating engine state or writing to the WAL.
+struct BatchPlan<'a> {
+    engine: &'a StateMachineEngine,
+    definitions: HashMap<(String, u32), Arc<MachineDefinition>>,
+    instances: HashMap<String, PlannedInstance>,
+    applied_keys: HashMap<String, HashMap<String, (Option<String>, usize)>>,
+    reset_idempotency: HashSet<String>,
+}
+
+impl<'a> BatchPlan<'a> {
+    fn new(engine: &'a StateMachineEngine) -> Self {
+        Self {
+            engine,
+            definitions: HashMap::new(),
+            instances: HashMap::new(),
+            applied_keys: HashMap::new(),
+            reset_idempotency: HashSet::new(),
+        }
+    }
+
+    fn definition(&self, machine: &str, version: u32) -> Option<Arc<MachineDefinition>> {
+        let key = (machine.to_string(), version);
+        self.definitions
+            .get(&key)
+            .cloned()
+            .or_else(|| self.engine.definitions.get(&key).map(|r| r.clone()))
+    }
+
+    fn instance(&self, instance_id: &str) -> Option<PlannedInstance> {
+        if let Some(planned) = self.instances.get(instance_id) {
+            return Some(planned.clone());
+        }
+        self.engine.instances.get(instance_id).map(|r| {
+            let instance = r.read();
+            PlannedInstance {
+                machine: instance.machine.clone(),
+                version: instance.version,
+                state: instance.state.clone(),
+                ctx: instance.ctx.clone(),
+                deleted: instance.is_deleted(),
+                last_wal_offset: instance.last_wal_offset,
+                changed: false,
+                create_idempotency_key: instance.create_idempotency_key.clone(),
+                create_request_hash: instance.create_request_hash.clone(),
+            }
+        })
+    }
+
+    fn check(&mut self, index: usize, op: &BatchOp) -> Result<PlannedOp, CoreError> {
+        match op {
+            BatchOp::PutMachine {
+                machine,
+                version,
+                definition,
+            } => {
+                let existing = self.definition(machine, *version);
+                match validate_put_machine(machine, *version, definition, existing.as_deref())? {
+                    ValidatedPutMachine::AlreadyExists(_) => Ok(PlannedOp::Execute),
+                    ValidatedPutMachine::Create(new_def) => {
+                        self.definitions
+                            .insert((machine.clone(), *version), new_def);
+                        Ok(PlannedOp::Execute)
+                    }
+                }
+            }
+
+            BatchOp::CreateInstance {
+                instance_id,
+                machine,
+                version,
+                initial_ctx,
+                idempotency_key,
+            } => {
+                let existing = self.instance(instance_id);
+                let existing_meta = existing.as_ref().map(|inst| ExistingInstanceMeta {
+                    machine: &inst.machine,
+                    version: inst.version,
+                    deleted: inst.deleted,
+                    create_idempotency_key: inst.create_idempotency_key.as_deref(),
+                    create_request_hash: inst.create_request_hash.as_deref(),
+                });
+                let (initial_ctx, create_hash) = match validate_create_instance(
+                    instance_id,
+                    machine,
+                    *version,
+                    initial_ctx.clone(),
+                    idempotency_key.as_deref(),
+                    existing_meta.as_ref(),
+                    self.engine.allow_instance_recreate,
+                )? {
+                    ValidatedCreateInstance::AlreadyCreated => return Ok(PlannedOp::Execute),
+                    ValidatedCreateInstance::Create {
+                        initial_ctx,
+                        create_hash,
+                        ..
+                    } => (initial_ctx, create_hash),
+                };
+                let definition = self.definition(machine, *version).ok_or_else(|| {
+                    CoreError::MachineVersionNotFound {
+                        machine: machine.clone(),
+                        version: *version,
+                    }
+                })?;
+                self.applied_keys.remove(instance_id);
+                self.reset_idempotency.insert(instance_id.clone());
+                self.instances.insert(
+                    instance_id.clone(),
+                    PlannedInstance {
+                        machine: machine.clone(),
+                        version: *version,
+                        state: definition.initial.as_str().to_string(),
+                        ctx: initial_ctx,
+                        deleted: false,
+                        last_wal_offset: 0,
+                        changed: true,
+                        create_idempotency_key: idempotency_key.clone(),
+                        create_request_hash: create_hash,
+                    },
+                );
+                Ok(PlannedOp::Execute)
+            }
+
+            BatchOp::ApplyEvent {
+                instance_id,
+                event,
+                payload,
+                expected_state,
+                expected_wal_offset,
+                event_id: _,
+                idempotency_key,
+            } => {
+                let not_found = || CoreError::InstanceNotFound {
+                    instance_id: instance_id.clone(),
+                };
+                let mut planned = self.instance(instance_id).ok_or_else(not_found)?;
+                if planned.deleted {
+                    return Err(not_found());
+                }
+                let incoming_hash = idempotency_key
+                    .as_deref()
+                    .map(|_| request_fingerprint(event, payload));
+                if let (Some(key), Some(hash)) =
+                    (idempotency_key.as_deref(), incoming_hash.as_deref())
+                {
+                    if let Some((recorded_hash, source_index)) =
+                        self.applied_keys.get(instance_id).and_then(|m| m.get(key))
+                    {
+                        check_event_idempotency_hash(
+                            instance_id,
+                            key,
+                            recorded_hash.as_deref(),
+                            hash,
+                        )?;
+                        return Ok(PlannedOp::ReplayBatchApply {
+                            source_index: *source_index,
+                        });
+                    }
+                    if !self.reset_idempotency.contains(instance_id) {
+                        if let Some(cached) = self
+                            .engine
+                            .idempotency_cache
+                            .get(instance_id)
+                            .and_then(|m| m.get(key).cloned())
+                        {
+                            check_event_idempotency_hash(
+                                instance_id,
+                                key,
+                                cached.request_hash.as_deref(),
+                                hash,
+                            )?;
+                            return Ok(PlannedOp::ReplayCachedApply {
+                                result: ApplyResult {
+                                    applied: false,
+                                    ..cached.result
+                                },
+                                machine: planned.machine,
+                                version: planned.version,
+                            });
+                        }
+                    }
+                }
+                check_expectations(
+                    &planned.state,
+                    planned.last_wal_offset,
+                    expected_state.as_deref(),
+                    None,
+                )?;
+                if let Some(expected) = *expected_wal_offset {
+                    // After an earlier op of the batch changed the instance, the
+                    // offset this op would see is only assigned at commit, so no
+                    // expectation can match; `actual` reports the pre-batch offset.
+                    if planned.changed || planned.last_wal_offset != expected {
+                        return Err(CoreError::WalOffsetConflict {
+                            expected,
+                            actual: planned.last_wal_offset,
+                        });
+                    }
+                }
+                let definition = self
+                    .definition(&planned.machine, planned.version)
+                    .ok_or_else(|| CoreError::MachineVersionNotFound {
+                        machine: planned.machine.clone(),
+                        version: planned.version,
+                    })?;
+                let to_state =
+                    resolve_transition(&definition, &planned.state, &planned.ctx, event)?;
+
+                planned.ctx = merge_ctx(&planned.ctx, payload);
+                planned.state = to_state.as_str().to_string();
+                planned.changed = true;
+                self.instances.insert(instance_id.clone(), planned);
+                if let Some(key) = idempotency_key {
+                    self.applied_keys
+                        .entry(instance_id.clone())
+                        .or_default()
+                        .insert(key.clone(), (incoming_hash, index));
+                }
+                Ok(PlannedOp::Execute)
+            }
+
+            BatchOp::DeleteInstance { instance_id, .. } => {
+                let mut planned =
+                    self.instance(instance_id)
+                        .ok_or_else(|| CoreError::InstanceNotFound {
+                            instance_id: instance_id.clone(),
+                        })?;
+                if !planned.deleted {
+                    planned.deleted = true;
+                    planned.changed = true;
+                    self.instances.insert(instance_id.clone(), planned);
+                }
+                Ok(PlannedOp::Execute)
+            }
+        }
     }
 }
 
@@ -1703,6 +2371,894 @@ mod tests {
 
         assert_eq!(applied, 1);
         assert_eq!(engine.get_instance("i-1").unwrap().state, "paid");
+    }
+
+    fn flow_definition() -> Value {
+        json!({
+            "states": ["a", "b", "c"],
+            "initial": "a",
+            "transitions": [
+                {"from": "a", "event": "NEXT", "to": "b"},
+                {"from": "b", "event": "NEXT", "to": "c", "guard": "ctx.ready"},
+                {"from": ["a", "b", "c"], "event": "TICK", "to": "a"}
+            ]
+        })
+    }
+
+    fn event_op(instance_id: &str, event: &str, payload: Value) -> BatchOp {
+        BatchOp::ApplyEvent {
+            instance_id: instance_id.to_string(),
+            event: event.to_string(),
+            payload,
+            expected_state: None,
+            expected_wal_offset: None,
+            event_id: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn create_op(instance_id: &str, machine: &str) -> BatchOp {
+        BatchOp::CreateInstance {
+            instance_id: instance_id.to_string(),
+            machine: machine.to_string(),
+            version: 1,
+            initial_ctx: json!({}),
+            idempotency_key: None,
+        }
+    }
+
+    #[test]
+    fn test_atomic_batch_second_of_three_fails_applies_nothing() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        let before = engine.get_instance("x-1").unwrap();
+        let seq_before = engine.wal().next_sequence();
+
+        let err = engine
+            .apply_batch_atomic(&[
+                event_op("x-1", "NEXT", json!({"k": 1})),
+                event_op("missing", "NEXT", json!({})),
+                event_op("x-1", "TICK", json!({})),
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::InstanceNotFound { .. }
+            }
+        ));
+        assert_eq!(err.committed(), 0);
+
+        let after = engine.get_instance("x-1").unwrap();
+        assert_eq!(after.state, "a");
+        assert_eq!(after.ctx, before.ctx);
+        assert_eq!(after.last_wal_offset, before.last_wal_offset);
+        assert_eq!(engine.wal().next_sequence(), seq_before);
+    }
+
+    #[test]
+    fn test_atomic_batch_validates_against_effects_of_earlier_ops() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+
+        // The guard of the second NEXT reads the ctx the first NEXT merged.
+        let results = engine
+            .apply_batch_atomic(&[
+                event_op("x-1", "NEXT", json!({"ready": true})),
+                event_op("x-1", "NEXT", json!({})),
+            ])
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(engine.get_instance("x-1").unwrap().state, "c");
+
+        // Without the flag the second op's guard fails, so the first is not applied.
+        engine
+            .create_instance("x-2", "flow", 1, json!({}), None)
+            .unwrap();
+        let err = engine
+            .apply_batch_atomic(&[
+                event_op("x-2", "NEXT", json!({})),
+                event_op("x-2", "NEXT", json!({})),
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::GuardFailed { .. }
+            }
+        ));
+        assert_eq!(engine.get_instance("x-2").unwrap().state, "a");
+
+        // A machine registered and an instance created earlier in the batch are usable.
+        engine
+            .apply_batch_atomic(&[
+                BatchOp::PutMachine {
+                    machine: "fresh".to_string(),
+                    version: 1,
+                    definition: flow_definition(),
+                },
+                create_op("f-1", "fresh"),
+                event_op("f-1", "NEXT", json!({})),
+            ])
+            .unwrap();
+        assert_eq!(engine.get_instance("f-1").unwrap().state, "b");
+    }
+
+    #[test]
+    fn test_atomic_batch_matches_sequential_application() {
+        // Every op kind and the idempotent / recreate edges: validation must
+        // accept exactly what sequential application accepts, and the result
+        // must be the same state and the same number of WAL entries.
+        let ops = vec![
+            BatchOp::PutMachine {
+                machine: "flow".to_string(),
+                version: 1,
+                definition: flow_definition(),
+            },
+            // Same definition again: idempotent.
+            BatchOp::PutMachine {
+                machine: "flow".to_string(),
+                version: 1,
+                definition: flow_definition(),
+            },
+            create_op("i-1", "flow"),
+            create_op("i-2", "flow"),
+            event_op("i-1", "NEXT", json!({"ready": true})),
+            BatchOp::ApplyEvent {
+                instance_id: "i-1".to_string(),
+                event: "NEXT".to_string(),
+                payload: json!({"n": 2}),
+                expected_state: Some("b".to_string()),
+                expected_wal_offset: None,
+                event_id: Some("evt-2".to_string()),
+                idempotency_key: Some("k-2".to_string()),
+            },
+            // Same idempotency key and identical request: a no-op replay.
+            BatchOp::ApplyEvent {
+                instance_id: "i-1".to_string(),
+                event: "NEXT".to_string(),
+                payload: json!({"n": 2}),
+                expected_state: None,
+                expected_wal_offset: None,
+                event_id: Some("evt-2".to_string()),
+                idempotency_key: Some("k-2".to_string()),
+            },
+            BatchOp::DeleteInstance {
+                instance_id: "i-2".to_string(),
+                idempotency_key: None,
+            },
+            // Deleting again: idempotent.
+            BatchOp::DeleteInstance {
+                instance_id: "i-2".to_string(),
+                idempotency_key: None,
+            },
+            // Re-create the deleted id.
+            create_op("i-2", "flow"),
+            event_op("i-2", "TICK", json!({"t": true})),
+        ];
+
+        let (dir_batch, batch_engine) = test_engine();
+        let results = batch_engine.apply_batch_atomic(&ops).unwrap();
+        assert_eq!(results.len(), ops.len());
+
+        let (_dir_seq, seq_engine) = test_engine();
+        for op in &ops {
+            match op {
+                BatchOp::PutMachine {
+                    machine,
+                    version,
+                    definition,
+                } => {
+                    seq_engine
+                        .put_machine(machine, *version, definition)
+                        .unwrap();
+                }
+                BatchOp::CreateInstance {
+                    instance_id,
+                    machine,
+                    version,
+                    initial_ctx,
+                    idempotency_key,
+                } => {
+                    seq_engine
+                        .create_instance(
+                            instance_id,
+                            machine,
+                            *version,
+                            initial_ctx.clone(),
+                            idempotency_key.as_deref(),
+                        )
+                        .unwrap();
+                }
+                BatchOp::ApplyEvent {
+                    instance_id,
+                    event,
+                    payload,
+                    expected_state,
+                    expected_wal_offset,
+                    event_id,
+                    idempotency_key,
+                } => {
+                    seq_engine
+                        .apply_event(
+                            instance_id,
+                            event,
+                            payload.clone(),
+                            expected_state.as_deref(),
+                            *expected_wal_offset,
+                            event_id.as_deref(),
+                            idempotency_key.as_deref(),
+                        )
+                        .unwrap();
+                }
+                BatchOp::DeleteInstance {
+                    instance_id,
+                    idempotency_key,
+                } => {
+                    seq_engine
+                        .delete_instance(instance_id, idempotency_key.as_deref())
+                        .unwrap();
+                }
+            }
+        }
+
+        let summary = |engine: &StateMachineEngine| {
+            let mut v: Vec<_> = engine
+                .get_all_instances()
+                .into_iter()
+                .map(|i| (i.id, i.state, i.ctx))
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        assert_eq!(summary(&batch_engine), summary(&seq_engine));
+        assert_eq!(
+            batch_engine.wal().next_sequence(),
+            seq_engine.wal().next_sequence()
+        );
+        assert_eq!(batch_engine.get_instance("i-1").unwrap().state, "c");
+        assert_eq!(batch_engine.get_instance("i-2").unwrap().state, "a");
+
+        // The committed batch is recovered by WAL replay.
+        let expected = summary(&batch_engine);
+        drop(batch_engine);
+        let config = WalConfig::new(dir_batch.path())
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::EveryWrite);
+        let reopened = StateMachineEngine::new(config).unwrap();
+        assert_eq!(summary(&reopened), expected);
+    }
+
+    #[test]
+    fn test_atomic_batch_idempotency_key_conflict_rejects_whole_batch() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        let before = engine.get_instance("x-1").unwrap();
+        let seq_before = engine.wal().next_sequence();
+
+        // Reuse within the same batch with a changed payload rejects before writing anything.
+        let err = engine
+            .apply_batch_atomic(&[
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({"n": 1}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: Some("k-1".to_string()),
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({"n": 2}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: Some("k-1".to_string()),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::IdempotencyConflict { .. }
+            }
+        ));
+        assert_eq!(engine.get_instance("x-1").unwrap().state, before.state);
+        assert_eq!(engine.wal().next_sequence(), seq_before);
+
+        // Reuse against a previously committed key also rejects the entire batch.
+        engine
+            .apply_event(
+                "x-1",
+                "NEXT",
+                json!({"n": 1}),
+                None,
+                None,
+                None,
+                Some("k-prev"),
+            )
+            .unwrap();
+        let committed_seq = engine.wal().next_sequence();
+        let err = engine
+            .apply_batch_atomic(&[
+                create_op("x-2", "flow"),
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({"n": 2}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: Some("k-prev".to_string()),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::IdempotencyConflict { .. }
+            }
+        ));
+        assert!(engine.get_instance("x-2").is_err());
+        assert_eq!(engine.wal().next_sequence(), committed_seq);
+    }
+
+    #[test]
+    fn test_atomic_batch_offset_expectation_after_change_conflicts() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        let offset = engine.get_instance("x-1").unwrap().last_wal_offset;
+
+        // A correct expectation on an unchanged instance passes.
+        engine
+            .apply_batch_atomic(&[BatchOp::ApplyEvent {
+                instance_id: "x-1".to_string(),
+                event: "TICK".to_string(),
+                payload: json!({}),
+                expected_state: None,
+                expected_wal_offset: Some(offset),
+                event_id: None,
+                idempotency_key: None,
+            }])
+            .unwrap();
+        let offset = engine.get_instance("x-1").unwrap().last_wal_offset;
+
+        // Once an earlier op changed the instance, no expectation can match.
+        let err = engine
+            .apply_batch_atomic(&[
+                event_op("x-1", "TICK", json!({})),
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "TICK".to_string(),
+                    payload: json!({}),
+                    expected_state: None,
+                    expected_wal_offset: Some(offset),
+                    event_id: None,
+                    idempotency_key: None,
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::WalOffsetConflict { .. }
+            }
+        ));
+        assert_eq!(engine.get_instance("x-1").unwrap().last_wal_offset, offset);
+    }
+
+    #[test]
+    fn test_atomic_batch_commit_failure_reports_committed_count() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        // Validation passes, but the first WAL write fails.
+        engine.wal().close().unwrap();
+
+        let err = engine
+            .apply_batch_atomic(&[
+                event_op("x-1", "NEXT", json!({})),
+                event_op("x-1", "TICK", json!({})),
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::CommitFailed {
+                index: 0,
+                error: CoreError::Wal(_)
+            }
+        ));
+        assert_eq!(err.committed(), 0);
+        assert_eq!(engine.get_instance("x-1").unwrap().state, "a");
+    }
+
+    #[test]
+    fn test_atomic_batch_is_not_interleaved_with_concurrent_writes() {
+        use rstmdb_wal::WalOffset;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::Never);
+        let engine = Arc::new(StateMachineEngine::new(config).unwrap());
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("batch", "flow", 1, json!({}), None)
+            .unwrap();
+        engine
+            .create_instance("single", "flow", 1, json!({}), None)
+            .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let engine = Arc::clone(&engine);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    engine
+                        .apply_event("single", "TICK", json!({}), None, None, None, None)
+                        .unwrap();
+                }
+            })
+        };
+
+        const BATCH_LEN: usize = 3;
+        for _ in 0..50 {
+            let ops: Vec<_> = (0..BATCH_LEN)
+                .map(|_| event_op("batch", "TICK", json!({})))
+                .collect();
+            engine.apply_batch_atomic(&ops).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        // In WAL sequence order, every run of batch entries is whole batches.
+        let mut entries = engine
+            .wal()
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap();
+        entries.sort_by_key(|(seq, _, _)| *seq);
+        let mut run = 0;
+        let mut total = 0;
+        for (_, _, entry) in entries {
+            let is_batch = matches!(
+                &entry,
+                WalEntry::ApplyEvent { instance_id, .. } if instance_id == "batch"
+            );
+            if is_batch {
+                run += 1;
+                total += 1;
+            } else {
+                assert_eq!(
+                    run % BATCH_LEN,
+                    0,
+                    "a single write interleaved with a batch"
+                );
+                run = 0;
+            }
+        }
+        assert_eq!(run % BATCH_LEN, 0);
+        assert_eq!(total, 50 * BATCH_LEN);
+    }
+
+    fn key_event_op(instance_id: &str, event: &str, payload: Value, key: &str) -> BatchOp {
+        BatchOp::ApplyEvent {
+            instance_id: instance_id.to_string(),
+            event: event.to_string(),
+            payload,
+            expected_state: None,
+            expected_wal_offset: None,
+            event_id: None,
+            idempotency_key: Some(key.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_atomic_batch_prebatch_idempotency_replay_survives_eviction() {
+        let (_dir, engine) = test_engine();
+        let engine = engine.with_max_idempotency_keys(1);
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("o-1", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event(
+                "o-1",
+                "PAY",
+                json!({"items_ready": true}),
+                None,
+                None,
+                None,
+                Some("k1"),
+            )
+            .unwrap();
+
+        // Op 0 caches `k2` and evicts `k1` from the LRU during commit; op 1 was
+        // planned as a replay of `k1` and must return its cached result rather
+        // than re-executing `PAY` against `shipped` and failing with InvalidTransition.
+        let results = engine
+            .apply_batch_atomic(&[
+                key_event_op("o-1", "SHIP", json!({}), "k2"),
+                key_event_op("o-1", "PAY", json!({"items_ready": true}), "k1"),
+            ])
+            .expect("planned replay of k1 must survive eviction by k2");
+        assert!(matches!(
+            &results[0],
+            BatchOpResult::ApplyEvent { result, .. }
+                if result.applied && result.to_state == "shipped"
+        ));
+        assert!(matches!(
+            &results[1],
+            BatchOpResult::ApplyEvent { result, .. }
+                if !result.applied && result.from_state == "created" && result.to_state == "paid"
+        ));
+        assert_eq!(engine.get_instance("o-1").unwrap().state, "shipped");
+    }
+
+    #[test]
+    fn test_atomic_batch_self_loop_idempotency_replay_survives_eviction() {
+        use rstmdb_wal::WalOffset;
+
+        let (_dir, engine) = test_engine();
+        let engine = engine.with_max_idempotency_keys(1);
+        let def = json!({
+            "states": ["ready"],
+            "initial": "ready",
+            "transitions": [
+                {"from": "ready", "event": "INC", "to": "ready"},
+                {"from": "ready", "event": "OTHER", "to": "ready"}
+            ]
+        });
+        engine.put_machine("loop", 1, &def).unwrap();
+        engine
+            .create_instance("c-1", "loop", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("c-1", "INC", json!({"n": 1}), None, None, None, Some("k1"))
+            .unwrap();
+
+        let results = engine
+            .apply_batch_atomic(&[
+                key_event_op("c-1", "OTHER", json!({"m": 2}), "k2"),
+                key_event_op("c-1", "INC", json!({"n": 1}), "k1"),
+            ])
+            .expect("planned self-loop replay of k1 must survive eviction");
+        assert!(matches!(
+            &results[1],
+            BatchOpResult::ApplyEvent { result, .. } if !result.applied
+        ));
+
+        let inc_wal_count = engine
+            .wal()
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, _, entry)| {
+                matches!(entry, WalEntry::ApplyEvent { event, .. } if event == "INC")
+            })
+            .count();
+        assert_eq!(inc_wal_count, 1, "replayed self-loop must not apply twice");
+    }
+
+    #[test]
+    fn test_atomic_batch_intrabatch_idempotency_replay_survives_eviction() {
+        let (_dir, engine) = test_engine();
+        let engine = engine.with_max_idempotency_keys(1);
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+
+        let results = engine
+            .apply_batch_atomic(&[
+                key_event_op("x-1", "NEXT", json!({"ready": true}), "k1"),
+                key_event_op("x-1", "NEXT", json!({}), "k2"),
+                key_event_op("x-1", "NEXT", json!({"ready": true}), "k1"),
+            ])
+            .expect("intra-batch replay of k1 must survive eviction by k2");
+        assert!(matches!(
+            &results[0],
+            BatchOpResult::ApplyEvent { result, .. }
+                if result.applied && result.from_state == "a" && result.to_state == "b"
+        ));
+        assert!(matches!(
+            &results[1],
+            BatchOpResult::ApplyEvent { result, .. }
+                if result.applied && result.from_state == "b" && result.to_state == "c"
+        ));
+        assert!(matches!(
+            &results[2],
+            BatchOpResult::ApplyEvent { result, .. }
+                if !result.applied && result.from_state == "a" && result.to_state == "b"
+        ));
+        assert_eq!(engine.get_instance("x-1").unwrap().state, "c");
+    }
+
+    #[test]
+    fn test_apply_event_deleted_instance_with_cached_key_returns_not_found() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1"))
+            .unwrap();
+        engine.delete_instance("x-1", None).unwrap();
+
+        let single_err = engine
+            .apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1"))
+            .unwrap_err();
+        assert!(matches!(single_err, CoreError::InstanceNotFound { .. }));
+
+        let batch_err = engine
+            .apply_batch_atomic(&[key_event_op("x-1", "NEXT", json!({}), "k1")])
+            .unwrap_err();
+        assert!(matches!(
+            batch_err,
+            BatchError::Rejected {
+                index: 0,
+                error: CoreError::InstanceNotFound { .. }
+            }
+        ));
+
+        // Deleting earlier in the same batch must also reject a cached key replay.
+        engine
+            .create_instance("x-2", "flow", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("x-2", "NEXT", json!({}), None, None, None, Some("k1"))
+            .unwrap();
+        let in_batch_err = engine
+            .apply_batch_atomic(&[
+                BatchOp::DeleteInstance {
+                    instance_id: "x-2".to_string(),
+                    idempotency_key: None,
+                },
+                key_event_op("x-2", "NEXT", json!({}), "k1"),
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            in_batch_err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::InstanceNotFound { .. }
+            }
+        ));
+        assert_eq!(engine.get_instance("x-2").unwrap().state, "b");
+    }
+
+    #[test]
+    fn test_atomic_batch_wal_recovery_replay() {
+        let (dir, engine) = test_engine();
+        engine
+            .apply_batch_atomic(&[
+                BatchOp::PutMachine {
+                    machine: "flow".to_string(),
+                    version: 1,
+                    definition: flow_definition(),
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "x-1".to_string(),
+                    machine: "flow".to_string(),
+                    version: 1,
+                    initial_ctx: json!({"a": 1}),
+                    idempotency_key: Some("c1".to_string()),
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({"step": 1}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: Some("e-1".to_string()),
+                    idempotency_key: Some("k1".to_string()),
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "x-2".to_string(),
+                    machine: "flow".to_string(),
+                    version: 1,
+                    initial_ctx: json!({}),
+                    idempotency_key: None,
+                },
+                BatchOp::DeleteInstance {
+                    instance_id: "x-2".to_string(),
+                    idempotency_key: None,
+                },
+            ])
+            .unwrap();
+        drop(engine);
+
+        let recovered = reopen_with(&dir, RecoveryState::default());
+        assert!(recovered.get_machine("flow", 1).is_ok());
+        let inst = recovered.get_instance("x-1").unwrap();
+        assert_eq!(inst.state, "b");
+        assert_eq!(inst.last_event_id.as_deref(), Some("e-1"));
+        assert!(matches!(
+            recovered.get_instance("x-2"),
+            Err(CoreError::InstanceNotFound { .. })
+        ));
+
+        let (replayed_inst, replayed_offset) = recovered
+            .create_instance("x-1", "flow", 1, json!({"a": 1}), Some("c1"))
+            .unwrap();
+        assert_eq!(
+            replayed_inst.state, "b",
+            "recovered CreateInstance key c1 must replay"
+        );
+        assert_eq!(replayed_offset, inst.last_wal_offset);
+        let replayed = recovered
+            .apply_event(
+                "x-1",
+                "NEXT",
+                json!({"step": 1}),
+                None,
+                None,
+                Some("e-1"),
+                Some("k1"),
+            )
+            .unwrap();
+        assert!(!replayed.applied, "recovered ApplyEvent key k1 must replay");
+    }
+
+    #[test]
+    fn test_atomic_batch_delete_then_recreate() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+        engine
+            .create_instance("x-1", "flow", 1, json!({"round": 1}), None)
+            .unwrap();
+        engine
+            .apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1"))
+            .unwrap();
+
+        let results = engine
+            .apply_batch_atomic(&[
+                BatchOp::DeleteInstance {
+                    instance_id: "x-1".to_string(),
+                    idempotency_key: None,
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "x-1".to_string(),
+                    machine: "flow".to_string(),
+                    version: 1,
+                    initial_ctx: json!({"round": 2, "ready": true}),
+                    idempotency_key: None,
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({}),
+                    expected_state: Some("a".to_string()),
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: Some("k2".to_string()),
+                },
+            ])
+            .expect("delete + recreate + apply must succeed when allow_instance_recreate=true");
+        assert!(matches!(&results[0], BatchOpResult::DeleteInstance { .. }));
+        assert!(matches!(
+            &results[1],
+            BatchOpResult::CreateInstance { instance, .. } if instance.state == "a"
+        ));
+        assert!(matches!(
+            &results[2],
+            BatchOpResult::ApplyEvent { result, .. }
+                if result.applied && result.from_state == "a" && result.to_state == "b"
+        ));
+        let inst = engine.get_instance("x-1").unwrap();
+        assert_eq!(inst.state, "b");
+        assert_eq!(inst.ctx, json!({"round": 2, "ready": true}));
+        let after_recreate = engine
+            .apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1"))
+            .unwrap();
+        assert!(
+            after_recreate.applied,
+            "pre-delete key k1 must be cleared on recreate"
+        );
+        assert_eq!(after_recreate.to_state, "c");
+
+        // Disallowing instance recreate must reject before deleting.
+        let (_dir2, blocked) = test_engine();
+        let blocked = blocked.with_allow_instance_recreate(false);
+        blocked.put_machine("flow", 1, &flow_definition()).unwrap();
+        blocked
+            .create_instance("x-1", "flow", 1, json!({}), None)
+            .unwrap();
+        let err = blocked
+            .apply_batch_atomic(&[
+                BatchOp::DeleteInstance {
+                    instance_id: "x-1".to_string(),
+                    idempotency_key: None,
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "x-1".to_string(),
+                    machine: "flow".to_string(),
+                    version: 1,
+                    initial_ctx: json!({}),
+                    idempotency_key: None,
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BatchError::Rejected {
+                index: 1,
+                error: CoreError::InstanceExists { .. }
+            }
+        ));
+        assert_eq!(blocked.get_instance("x-1").unwrap().state, "a");
+    }
+
+    #[test]
+    fn test_atomic_batch_create_apply_delete_in_one_batch() {
+        let (_dir, engine) = test_engine();
+        engine.put_machine("flow", 1, &flow_definition()).unwrap();
+
+        let results = engine
+            .apply_batch_atomic(&[
+                BatchOp::CreateInstance {
+                    instance_id: "x-1".to_string(),
+                    machine: "flow".to_string(),
+                    version: 1,
+                    initial_ctx: json!({}),
+                    idempotency_key: None,
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "x-1".to_string(),
+                    event: "NEXT".to_string(),
+                    payload: json!({}),
+                    expected_state: Some("a".to_string()),
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: Some("k1".to_string()),
+                },
+                BatchOp::DeleteInstance {
+                    instance_id: "x-1".to_string(),
+                    idempotency_key: None,
+                },
+            ])
+            .expect("create -> apply -> delete in one batch must succeed");
+        assert!(matches!(
+            &results[0],
+            BatchOpResult::CreateInstance { instance, .. } if instance.state == "a"
+        ));
+        assert!(matches!(
+            &results[1],
+            BatchOpResult::ApplyEvent { result, .. }
+                if result.applied && result.from_state == "a" && result.to_state == "b"
+        ));
+        assert!(matches!(&results[2], BatchOpResult::DeleteInstance { .. }));
+        assert!(matches!(
+            engine.get_instance("x-1"),
+            Err(CoreError::InstanceNotFound { .. })
+        ));
+        assert!(matches!(
+            engine.apply_event("x-1", "NEXT", json!({}), None, None, None, Some("k1")),
+            Err(CoreError::InstanceNotFound { .. })
+        ));
     }
 
     #[test]

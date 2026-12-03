@@ -194,7 +194,7 @@ rstmdb-cli apply-event -i inst-001 -e UPDATE -p '{"user": {"name": "bob", "role"
 
 ## Batch Events
 
-Apply multiple events atomically:
+Apply multiple events in a single batch:
 
 ```bash
 # Via API (not CLI)
@@ -202,7 +202,7 @@ Apply multiple events atomically:
   "op": "BATCH",
   "params": {
     "mode": "atomic",
-    "operations": [
+    "ops": [
       {"op": "APPLY_EVENT", "params": {"instance_id": "order-001", "event": "PAY", "payload": {}}},
       {"op": "APPLY_EVENT", "params": {"instance_id": "order-002", "event": "PAY", "payload": {}}}
     ]
@@ -211,7 +211,9 @@ Apply multiple events atomically:
 ```
 
 Modes:
-- `atomic` - All operations succeed or all fail
+- `atomic` - Validated up front, applied in order under a write gate; if any
+  validation fails, nothing is applied (not crash-atomic — see
+  [Batch](../api/events.md#atomic-mode) for limits)
 - `best_effort` - Apply as many as possible, report failures
 
 ## Best Practices

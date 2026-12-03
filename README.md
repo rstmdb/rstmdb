@@ -12,7 +12,7 @@ A state machine database with WAL durability and snapshot compaction.
 - **Guard Expressions** - Conditional transitions based on context
 - **Idempotency** - Safe retries with idempotency keys
 - **Fail-closed WAL** - If the open WAL file is deleted or replaced on disk, the server refuses writes (and says so in `INFO`) instead of acknowledging writes it cannot recover
-- **Batch Operations** - Execute multiple operations atomically
+- **Batch Operations** - `atomic` mode validates every operation up front and applies them in order under a write gate (not crash-atomic); `best_effort` applies what it can
 - **Event Streaming** - Watch instance changes in real-time with WATCH_INSTANCE and WATCH_ALL
 
 ## Quick Start

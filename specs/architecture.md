@@ -309,7 +309,12 @@ All mutations must be durably written to the WAL before acknowledgment. This ens
 **Atomicity**:
 
 - Single instance operations are atomic (hold write lock)
-- Batch operations with `mode: atomic` use transaction semantics
+- Batch operations with `mode: atomic` are validated up front and applied in
+  order under an engine write gate that excludes other writes (not
+  crash-atomic): every op is validated against the current state plus earlier
+  ops of the batch before any is applied. Each op is still its own WAL record,
+  so readers outside the write gate and replication streams see entries as they
+  are written, and a WAL I/O error or crash mid-commit can leave a prefix
 - WAL writes are sequential (single writer)
 
 **Metrics**:
