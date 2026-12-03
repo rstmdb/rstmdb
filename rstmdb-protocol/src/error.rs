@@ -76,9 +76,40 @@ pub enum ErrorCode {
     ReadOnlyMode,
     ReplicationTimeout,
     ReplicationError,
+
+    /// Forward-compatibility fallback for unrecognized error codes sent by newer servers.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ErrorCode {
+    /// Returns the canonical `SCREAMING_SNAKE_CASE` wire name for this error code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::UnsupportedProtocol => "UNSUPPORTED_PROTOCOL",
+            ErrorCode::BadRequest => "BAD_REQUEST",
+            ErrorCode::Unauthorized => "UNAUTHORIZED",
+            ErrorCode::AuthFailed => "AUTH_FAILED",
+            ErrorCode::NotFound => "NOT_FOUND",
+            ErrorCode::MachineNotFound => "MACHINE_NOT_FOUND",
+            ErrorCode::MachineVersionExists => "MACHINE_VERSION_EXISTS",
+            ErrorCode::MachineVersionLimitExceeded => "MACHINE_VERSION_LIMIT_EXCEEDED",
+            ErrorCode::InstanceNotFound => "INSTANCE_NOT_FOUND",
+            ErrorCode::InstanceExists => "INSTANCE_EXISTS",
+            ErrorCode::InvalidTransition => "INVALID_TRANSITION",
+            ErrorCode::GuardFailed => "GUARD_FAILED",
+            ErrorCode::Conflict => "CONFLICT",
+            ErrorCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            ErrorCode::WalIoError => "WAL_IO_ERROR",
+            ErrorCode::InternalError => "INTERNAL_ERROR",
+            ErrorCode::RateLimited => "RATE_LIMITED",
+            ErrorCode::ReadOnlyMode => "READ_ONLY_MODE",
+            ErrorCode::ReplicationTimeout => "REPLICATION_TIMEOUT",
+            ErrorCode::ReplicationError => "REPLICATION_ERROR",
+            ErrorCode::Unknown => "UNKNOWN",
+        }
+    }
+
     /// Returns whether this error is potentially retryable.
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -93,28 +124,7 @@ impl ErrorCode {
 
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ErrorCode::UnsupportedProtocol => write!(f, "UNSUPPORTED_PROTOCOL"),
-            ErrorCode::BadRequest => write!(f, "BAD_REQUEST"),
-            ErrorCode::Unauthorized => write!(f, "UNAUTHORIZED"),
-            ErrorCode::AuthFailed => write!(f, "AUTH_FAILED"),
-            ErrorCode::NotFound => write!(f, "NOT_FOUND"),
-            ErrorCode::MachineNotFound => write!(f, "MACHINE_NOT_FOUND"),
-            ErrorCode::MachineVersionExists => write!(f, "MACHINE_VERSION_EXISTS"),
-            ErrorCode::MachineVersionLimitExceeded => write!(f, "MACHINE_VERSION_LIMIT_EXCEEDED"),
-            ErrorCode::InstanceNotFound => write!(f, "INSTANCE_NOT_FOUND"),
-            ErrorCode::InstanceExists => write!(f, "INSTANCE_EXISTS"),
-            ErrorCode::InvalidTransition => write!(f, "INVALID_TRANSITION"),
-            ErrorCode::GuardFailed => write!(f, "GUARD_FAILED"),
-            ErrorCode::Conflict => write!(f, "CONFLICT"),
-            ErrorCode::IdempotencyConflict => write!(f, "IDEMPOTENCY_CONFLICT"),
-            ErrorCode::WalIoError => write!(f, "WAL_IO_ERROR"),
-            ErrorCode::InternalError => write!(f, "INTERNAL_ERROR"),
-            ErrorCode::RateLimited => write!(f, "RATE_LIMITED"),
-            ErrorCode::ReadOnlyMode => write!(f, "READ_ONLY_MODE"),
-            ErrorCode::ReplicationTimeout => write!(f, "REPLICATION_TIMEOUT"),
-            ErrorCode::ReplicationError => write!(f, "REPLICATION_ERROR"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -204,6 +214,36 @@ mod tests {
 
         let parsed: ErrorCode = serde_json::from_str("\"CONFLICT\"").unwrap();
         assert_eq!(parsed, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn test_unknown_error_code_deserializes_gracefully() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<ErrorCode>();
+
+        let parsed: ErrorCode = serde_json::from_str("\"FUTURE_ERROR_CODE\"").unwrap();
+        assert_eq!(parsed, ErrorCode::Unknown);
+        assert!(!parsed.is_retryable());
+        assert_eq!(parsed.as_str(), "UNKNOWN");
+        assert_eq!(format!("{parsed}"), "UNKNOWN");
+        assert_eq!(ErrorCode::Conflict.as_str(), "CONFLICT");
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::Unknown).unwrap(),
+            "\"UNKNOWN\""
+        );
+
+        let frame_json = serde_json::json!({
+            "type": "response",
+            "id": "req-1",
+            "status": "error",
+            "error": {
+                "code": "FUTURE_NEW_CODE",
+                "message": "unrecognized future error code",
+                "retryable": false
+            }
+        });
+        let resp: crate::Response = serde_json::from_value(frame_json).unwrap();
+        assert_eq!(resp.error.unwrap().code, ErrorCode::Unknown);
     }
 
     #[test]

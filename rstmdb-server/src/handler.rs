@@ -536,28 +536,7 @@ impl CommandHandler {
 
     /// Returns the string name for an error code.
     fn error_code_name(code: ErrorCode) -> &'static str {
-        match code {
-            ErrorCode::UnsupportedProtocol => "UNSUPPORTED_PROTOCOL",
-            ErrorCode::BadRequest => "BAD_REQUEST",
-            ErrorCode::Unauthorized => "UNAUTHORIZED",
-            ErrorCode::AuthFailed => "AUTH_FAILED",
-            ErrorCode::NotFound => "NOT_FOUND",
-            ErrorCode::MachineNotFound => "MACHINE_NOT_FOUND",
-            ErrorCode::MachineVersionExists => "MACHINE_VERSION_EXISTS",
-            ErrorCode::MachineVersionLimitExceeded => "MACHINE_VERSION_LIMIT_EXCEEDED",
-            ErrorCode::InstanceNotFound => "INSTANCE_NOT_FOUND",
-            ErrorCode::InstanceExists => "INSTANCE_EXISTS",
-            ErrorCode::InvalidTransition => "INVALID_TRANSITION",
-            ErrorCode::GuardFailed => "GUARD_FAILED",
-            ErrorCode::Conflict => "CONFLICT",
-            ErrorCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
-            ErrorCode::WalIoError => "WAL_IO_ERROR",
-            ErrorCode::InternalError => "INTERNAL_ERROR",
-            ErrorCode::RateLimited => "RATE_LIMITED",
-            ErrorCode::ReadOnlyMode => "READ_ONLY_MODE",
-            ErrorCode::ReplicationTimeout => "REPLICATION_TIMEOUT",
-            ErrorCode::ReplicationError => "REPLICATION_ERROR",
-        }
+        code.as_str()
     }
 
     fn handle_hello(&self, session: &mut Session, params: &Value) -> Result<Value, ServerError> {
