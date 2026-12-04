@@ -1386,10 +1386,7 @@ impl StateMachineEngine {
         let candidates: Vec<String> = self
             .instances
             .iter()
-            .filter(|e| {
-                let i = e.value().read();
-                i.is_deleted() && i.deleted_at.is_some_and(|t| t <= cutoff_ms)
-            })
+            .filter(|e| tombstone_expired(&e.value().read(), cutoff_ms))
             .map(|e| e.key().clone())
             .collect();
         if candidates.is_empty() {
@@ -1401,10 +1398,7 @@ impl StateMachineEngine {
         for id in candidates {
             let gone = self
                 .instances
-                .remove_if(&id, |_, lock| {
-                    let i = lock.read();
-                    i.is_deleted() && i.deleted_at.is_some_and(|t| t <= cutoff_ms)
-                })
+                .remove_if(&id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
                 .is_some();
             if gone {
                 self.idempotency_cache.remove(&id);
@@ -2054,6 +2048,11 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
         }
         _ => ctx.clone(),
     }
+}
+
+/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
+fn tombstone_expired(instance: &Instance, cutoff_ms: i64) -> bool {
+    instance.is_deleted() && instance.deleted_at.is_some_and(|t| t <= cutoff_ms)
 }
 
 #[cfg(test)]
@@ -5698,5 +5697,37 @@ mod tests {
             .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
             .unwrap_err();
         assert!(matches!(err, CoreError::InstanceNotFound { .. }));
+    }
+
+    #[test]
+    fn create_retry_with_same_key_after_purge_creates_new_instance() {
+        let (_dir, engine) = tombstone_engine(false);
+        let (old, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        engine
+            .apply_event("a", "PAY", json!({}), None, None, None, None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+
+        // The purge dropped the old create record, so the key is free again.
+        let (created, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        assert!(created.last_wal_offset > old.last_wal_offset);
+        assert_eq!(created.state, "created");
+        assert!(!created.is_deleted());
+        let live = engine.get_instance("a").unwrap();
+        assert_eq!(live.state, "created");
+        assert_eq!(live.ctx, json!({"n": 1}));
+
+        // A second retry replays the new create instead of failing.
+        let (replayed, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        assert_eq!(replayed.last_wal_offset, created.last_wal_offset);
+        assert_eq!(replayed.state, "created");
+        assert_eq!(engine.instance_count(), 1);
     }
 }

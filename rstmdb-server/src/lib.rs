@@ -26,6 +26,9 @@ pub mod stream;
 pub mod tls;
 pub mod tombstones;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use auth::TokenValidator;
 pub use backup::{backup_head, BackupOpError, BackupRegistry, BeginOutcome, CHUNK_SIZE};
 pub use broadcast::{EventBroadcaster, EventFilter, InstanceEvent, Subscription, SubscriptionType};

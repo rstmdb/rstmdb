@@ -309,8 +309,10 @@ impl SnapshotStore {
     ///
     /// The index is written first, so a crash (or a failed index write) never
     /// leaves the index pointing at a missing file: on failure the in-memory
-    /// entries are restored and the error returned; after the index write a
-    /// leftover `.snap` file is only garbage.
+    /// entries are restored and the error returned. Once the index is durable
+    /// the entries are gone, so file removal is best-effort: a file that
+    /// cannot be removed is logged and left behind as garbage, and the call
+    /// still returns Ok.
     pub fn delete_snapshots(&self, snapshot_ids: &[String]) -> Result<usize, StorageError> {
         let _guard = self.write_lock.lock();
         let ids: HashSet<&str> = snapshot_ids.iter().map(String::as_str).collect();
@@ -332,9 +334,17 @@ impl SnapshotStore {
             }
         }
         // Remove every requested file, indexed or not: an unindexed one is
-        // garbage from an earlier interrupted delete.
+        // garbage from an earlier interrupted delete. The index no longer
+        // references these files, so a failure must not abort the rest.
         for id in &ids {
-            remove_if_exists(&self.snapshot_path(id))?;
+            let path = self.snapshot_path(id);
+            if let Err(e) = remove_if_exists(&path) {
+                tracing::warn!(
+                    "Failed to remove deleted snapshot file {}: {}",
+                    path.display(),
+                    e
+                );
+            }
         }
         sync_dir(&self.dir);
         Ok(removed.len())
@@ -908,5 +918,38 @@ mod tests {
         drop(store);
         let store = SnapshotStore::open(dir.path()).unwrap();
         assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_snapshots_succeeds_when_file_removal_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 3);
+
+        // A non-empty directory in place of a .snap file makes remove_file
+        // fail after the index write.
+        let stuck = dir.path().join(format!("{}.snap", ids[1]));
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        File::create(stuck.join("pin")).unwrap();
+        // Some privileged setups can unlink directories; skip there.
+        let probe = dir.path().join("probe-dir");
+        fs::create_dir(&probe).unwrap();
+        File::create(probe.join("pin")).unwrap();
+        if fs::remove_file(&probe).is_ok() {
+            return;
+        }
+
+        assert_eq!(store.delete_snapshots(&ids[..2]).unwrap(), 2);
+        assert_eq!(store.snapshot_count(), 1);
+        assert!(store.get_snapshot_meta("i-0").is_none());
+        assert!(store.get_snapshot_meta("i-1").is_none());
+        assert!(!dir.path().join(format!("{}.snap", ids[0])).exists());
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].instance_id, "i-2");
     }
 }

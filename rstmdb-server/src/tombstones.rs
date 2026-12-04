@@ -94,7 +94,7 @@ impl TombstoneSweeper {
                 match store.delete_snapshots(&orphans) {
                     Ok(removed) => snapshots_removed = removed,
                     Err(e) => tracing::warn!(
-                        "Tombstone sweep: failed to delete {} stale snapshots (retried next sweep): {}",
+                        "Tombstone sweep: failed to write snapshot index while deleting {} stale snapshots (retried next sweep): {}",
                         orphans.len(),
                         e
                     ),
@@ -150,40 +150,12 @@ impl TombstoneSweeper {
 mod tests {
     use super::*;
     use crate::compaction::{snapshot_and_compact, SnapshotMode};
-    use rstmdb_wal::{FsyncPolicy, WalConfig};
+    use crate::test_support::{machine, reopen, small_wal};
     use serde_json::json;
     use std::path::Path;
 
-    fn small_wal(dir: &Path) -> WalConfig {
-        WalConfig::new(dir.join("wal"))
-            .with_segment_size(4096)
-            .with_fsync_policy(FsyncPolicy::EveryWrite)
-    }
-
     fn open_store(dir: &Path) -> Arc<SnapshotStore> {
         Arc::new(SnapshotStore::open(dir.join("snapshots")).unwrap())
-    }
-
-    fn reopen(dir: &Path) -> Arc<StateMachineEngine> {
-        let store = SnapshotStore::open(dir.join("snapshots")).unwrap();
-        Arc::new(
-            StateMachineEngine::new_with_recovery(
-                small_wal(dir),
-                store.load_recovery_state().unwrap(),
-            )
-            .unwrap(),
-        )
-    }
-
-    fn machine() -> serde_json::Value {
-        json!({
-            "states": ["a", "b"],
-            "initial": "a",
-            "transitions": [
-                {"from": "a", "event": "GO", "to": "b"},
-                {"from": ["a", "b"], "event": "TOUCH", "to": "a"}
-            ]
-        })
     }
 
     fn touch(engine: &StateMachineEngine, id: &str, n: usize) {
@@ -338,7 +310,7 @@ mod tests {
 
         drop(engine);
         drop(store);
-        let engine = reopen(tmp.path());
+        let engine = Arc::new(reopen(tmp.path()));
         assert!(!engine.contains_instance("a"));
         assert!(engine.contains_instance("busy"));
     }
@@ -355,7 +327,7 @@ mod tests {
         drop(engine);
         drop(store);
         let reopen_time = rstmdb_core::now_ms();
-        let engine = reopen(tmp.path());
+        let engine = Arc::new(reopen(tmp.path()));
         let store = open_store(tmp.path());
         assert!(engine.contains_instance("a"));
         let resurrected = instance(&engine, "a");
@@ -436,5 +408,57 @@ mod tests {
         let state = store.load_recovery_state().unwrap();
         assert_eq!(state.snapshots.len(), 1);
         assert_eq!(state.snapshots[0].instance_id, "live");
+    }
+
+    /// Bound for real-time waits on `run`; its next tick is 60s away, so
+    /// finishing within this proves the behaviour under test.
+    const RUN_WAIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn run_returns_after_shutdown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = engine_with_tombstone(tmp.path());
+        let store = open_store(tmp.path());
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let task = tokio::spawn(Arc::new(sweeper(&engine, &store, 3600)).run(rx));
+
+        // Let the immediate first tick's sweep run, so shutdown arrives while
+        // `run` waits for the next tick.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(()).unwrap();
+        tokio::time::timeout(RUN_WAIT, task)
+            .await
+            .expect("run did not stop after shutdown")
+            .unwrap();
+        // Retention is an hour: the sweep kept the tombstone.
+        assert!(engine.contains_instance("a"));
+    }
+
+    #[tokio::test]
+    async fn run_sweeps_on_first_tick() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (engine, store, at) = tombstone_with_snapshot(tmp.path());
+        // Retention is 1s: wait until the tombstone is past it, so the first
+        // tick (which fires immediately) must purge it.
+        while rstmdb_core::now_ms() < at + 1000 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let task = tokio::spawn(Arc::new(sweeper(&engine, &store, 1)).run(rx));
+        let deadline = tokio::time::Instant::now() + RUN_WAIT;
+        while engine.contains_instance("a") || store.get_snapshot_meta("a").is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first tick did not sweep"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        tx.send(()).unwrap();
+        tokio::time::timeout(RUN_WAIT, task)
+            .await
+            .expect("run did not stop after shutdown")
+            .unwrap();
     }
 }
