@@ -1231,14 +1231,14 @@ mod tests {
         assert_eq!(wal.compacted_through(), Some(expected));
     }
 
-    /// Appends until 3 segments exist; returns (offset of the last record in
-    /// segment 1, offset of the record before it), then compacts segment 1.
     fn tracking_config(dir: &Path) -> WalConfig {
         WalConfig::new(dir)
             .with_segment_size(1024)
             .with_fsync_policy(FsyncPolicy::EveryWrite)
     }
 
+    /// Appends until 2 segments exist, then compacts segment 1. Returns
+    /// (offset of the last record in segment 1, offset of the record before it).
     fn compact_tracking_last(wal: &Wal) -> (u64, u64) {
         let mut prev = None;
         let mut last_in_first = None;

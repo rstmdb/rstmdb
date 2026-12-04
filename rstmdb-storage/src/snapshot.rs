@@ -433,7 +433,12 @@ impl SnapshotStore {
     pub fn machines_wal_offset(&self) -> Option<u64> {
         match self.read_machines_file() {
             Ok(file) => file.map(|f| f.wal_offset),
-            Err(_) => Some(0),
+            Err(e) => {
+                tracing::warn!(
+                    "cannot read {MACHINES_FILE}, treating it as predating any FLUSH_ALL: {e}"
+                );
+                Some(0)
+            }
         }
     }
 
