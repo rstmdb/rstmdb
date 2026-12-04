@@ -195,7 +195,9 @@ A deleted instance stays in memory as a tombstone. Every node runs a sweep once 
 | `0` | any | Forever |
 | `N` | any | `N` seconds |
 
-On the primary or a standalone server, the sweep also deletes the tombstone's snapshot file, so the next compaction can release the WAL behind it and a restart does not bring it back.
+On the primary or a standalone server, the sweep also deletes the tombstone's snapshot file, so the next compaction can release the WAL behind it. Once it has, a restart does not bring the instance back. Until then, a restart restores it as a tombstone with a fresh retention clock. On a primary with auto-compaction disabled, tombstones known only from the WAL get a fresh clock on every restart, as on replicas.
+
+Use the same `storage.allow_instance_recreate` and `storage.tombstone_retention_secs` on every node. Each node derives its retention from its own settings, so a replica left at defaults while the primary disables re-creation purges tombstones after 24 hours, and after it is promoted, deleted IDs can be reused.
 
 After a tombstone is purged, the server no longer knows the ID was ever used:
 

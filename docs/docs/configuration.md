@@ -65,6 +65,9 @@ storage:
   # true, forever if it is false, so deleted IDs are never reused.
   # WARNING: an explicit non-zero value with allow_instance_recreate: false
   # lets a deleted ID be re-created once the window has passed.
+  # Use the same allow_instance_recreate and tombstone_retention_secs on every
+  # node: each node derives its retention from its own settings, so a replica
+  # left at defaults purges after 24 h and, once promoted, reuses IDs.
   # tombstone_retention_secs: 86400
 
 # Authentication settings
@@ -193,6 +196,8 @@ All configuration options can be set via environment variables:
 | `RSTMDB_ALLOW_FLUSH_ALL` | `storage.allow_flush_all` | `false` |
 | `RSTMDB_MAX_IDEMPOTENCY_KEYS_PER_INSTANCE` | `storage.max_idempotency_keys_per_instance` | `1000` |
 | `RSTMDB_TOMBSTONE_RETENTION_SECS` | `storage.tombstone_retention_secs` | unset: `86400`, or `0` (forever) when `allow_instance_recreate` is `false` |
+
+Use the same `storage.allow_instance_recreate` and `storage.tombstone_retention_secs` on every node of a replicated cluster: each node derives its tombstone retention from its own settings, so a replica left at defaults while the primary disables re-creation purges tombstones after 24 hours, and once promoted it lets deleted IDs be reused.
 
 ### Authentication
 
