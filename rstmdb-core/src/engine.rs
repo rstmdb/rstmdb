@@ -191,8 +191,14 @@ pub struct StateMachineEngine {
     /// Write-ahead log.
     wal: Arc<Wal>,
 
-    /// Mutations hold it shared from WAL append to memory update; FLUSH_ALL
-    /// holds it exclusively, so no write straddles the FlushAll marker.
+    /// Every write path must hold this gate (shared or exclusive) from its
+    /// WAL append until the in-memory update is visible. FLUSH_ALL and atomic
+    /// batches hold it exclusively, so no write straddles the FlushAll
+    /// marker; [`Self::quiesced_wal_head`] takes it exclusively so that every
+    /// entry before the head it returns is already in memory. A write path
+    /// that skips the gate can have its entry before that head but missing
+    /// from the snapshots of the pass, and compaction would then delete an
+    /// entry recovery needs.
     write_gate: RwLock<()>,
 
     /// Whether to allow re-creating deleted instances with the same ID.
@@ -788,15 +794,10 @@ impl StateMachineEngine {
                 ValidatedCreateInstance::Create {
                     initial_ctx,
                     create_hash,
-                    recreate_deleted,
-                } => (initial_ctx, create_hash, recreate_deleted),
+                } => (initial_ctx, create_hash),
             }
         };
-        let (initial_ctx, create_hash, recreate_deleted) = validated;
-
-        if recreate_deleted {
-            self.instances.remove(instance_id);
-        }
+        let (initial_ctx, create_hash) = validated;
 
         // Get machine definition
         let definition = self.get_machine(machine, version)?;
@@ -827,7 +828,10 @@ impl StateMachineEngine {
         // A (re)created instance starts with a fresh idempotency scope.
         self.idempotency_cache.remove(instance_id);
 
-        // Store
+        // Store. A recreate replaces the tombstone in one shard-locked insert,
+        // so the id is never absent: a compaction scan that missed it would
+        // not account for the tombstone's snapshot. If the append above
+        // failed, the tombstone is still in place.
         self.instances
             .insert(instance_id.to_string(), RwLock::new(instance.clone()));
 
@@ -1368,10 +1372,15 @@ impl StateMachineEngine {
 
     /// WAL head once every in-flight mutation has finished updating memory.
     ///
-    /// Mutations hold the write gate shared from WAL append to memory update,
-    /// so taking it exclusively here means every entry before the returned
+    /// Mechanism: every write path holds `write_gate` (shared or exclusive)
+    /// from its WAL append until its in-memory update is visible. Taking the
+    /// gate exclusively here waits for those writers to finish and keeps new
+    /// ones out while the head is read, so every entry before the returned
     /// head is already visible in memory (machine definitions, instances).
-    /// Snapshot passes use it as the point their persisted state reflects.
+    /// Snapshot passes use it as the point their persisted state reflects:
+    /// a write path that appended without holding the gate could be before
+    /// this head yet missing from the pass's snapshots, and compaction would
+    /// delete an entry recovery needs.
     pub fn quiesced_wal_head(&self) -> Option<u64> {
         let _write = self.write_gate.write();
         self.wal.latest_offset().map(|o| o.as_u64())
@@ -1635,7 +1644,6 @@ enum ValidatedCreateInstance {
     Create {
         initial_ctx: Value,
         create_hash: Option<String>,
-        recreate_deleted: bool,
     },
 }
 
@@ -1677,20 +1685,18 @@ fn validate_create_instance(
         }
     }
 
-    let recreate_deleted = match existing {
-        Some(existing_inst) if existing_inst.deleted && allow_instance_recreate => true,
-        Some(_) => {
+    // A deleted id may be recreated (the new instance replaces the tombstone).
+    if let Some(existing_inst) = existing {
+        if !(existing_inst.deleted && allow_instance_recreate) {
             return Err(CoreError::InstanceExists {
                 instance_id: instance_id.to_string(),
             });
         }
-        None => false,
-    };
+    }
 
     Ok(ValidatedCreateInstance::Create {
         initial_ctx,
         create_hash,
-        recreate_deleted,
     })
 }
 
@@ -1817,7 +1823,6 @@ impl<'a> BatchPlan<'a> {
                     ValidatedCreateInstance::Create {
                         initial_ctx,
                         create_hash,
-                        ..
                     } => (initial_ctx, create_hash),
                 };
                 let definition = self.definition(machine, *version).ok_or_else(|| {
@@ -3752,6 +3757,45 @@ mod tests {
             .apply_event("i-reuse", "PAY", json!({}), None, None, None, None)
             .unwrap();
         assert_eq!(result.to_state, "paid");
+    }
+
+    /// Compaction scans `instances` concurrently with writers; a recreate
+    /// must replace the tombstone in place, never leave the id absent (the
+    /// scan would miss it and compact past its tombstone's history).
+    #[test]
+    fn test_recreate_never_leaves_id_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("x", "order", 1, json!({}), None)
+            .unwrap();
+        let done = AtomicBool::new(false);
+        let missing = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    if !engine.instances.contains_key("x") {
+                        missing.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            for i in 0..200 {
+                engine.delete_instance("x", None).unwrap();
+                engine
+                    .create_instance("x", "order", 1, json!({"i": i}), None)
+                    .unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            !missing.load(Ordering::SeqCst),
+            "recreate left the id absent from the instance map"
+        );
+        assert_eq!(engine.get_instance("x").unwrap().ctx, json!({"i": 199}));
     }
 
     #[test]

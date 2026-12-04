@@ -40,6 +40,8 @@ pub struct SnapshotPass {
 /// - the snapshot offset of every instance whose snapshot is older than its
 ///   in-memory state (a `MissingOnly` pass leaves those), since recovery
 ///   replays its entries after that offset;
+/// - the offset of every store snapshot whose id the scan did not visit,
+///   for the same reason;
 /// - the last FLUSH_ALL marker while the store still holds a snapshot or
 ///   machines.json at or before it, since only the marker tells recovery to
 ///   ignore them;
@@ -88,7 +90,9 @@ fn snapshot_and_compact_with(
     let mut boundary = head;
     let mut lower = |offset: u64| boundary = boundary.map(|b| b.min(offset));
 
+    let mut visited = std::collections::HashSet::new();
     for (instance, idempotency) in engine.instances_for_snapshot() {
+        visited.insert(instance.id.clone());
         // Offset covered by the snapshot this instance has after this pass.
         let covered = match (store.get_snapshot_meta(&instance.id), mode) {
             (Some(meta), SnapshotMode::Changed) if instance.last_wal_offset <= meta.wal_offset => {
@@ -108,6 +112,15 @@ fn snapshot_and_compact_with(
         // snapshot trails memory, those entries are its only durable record.
         if covered < instance.last_wal_offset {
             lower(covered);
+        }
+    }
+
+    // A store snapshot the scan did not visit (its id left memory, or the
+    // scan raced a write that swapped the map entry) is what recovery loads
+    // for that id, replaying the entries after it; keep them.
+    for meta in store.list_snapshots() {
+        if !visited.contains(&meta.instance_id) {
+            lower(meta.wal_offset);
         }
     }
 
@@ -906,6 +919,51 @@ mod tests {
         let after_clear = engine_view(&engine);
         assert!(!after_clear.0.contains_key("gone"));
         assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// Regression: a snapshot whose instance the scan did not visit (e.g. a
+    /// recreate swapped the map entry mid-scan) still lowers the boundary to
+    /// its offset; recovery would load it and replay the entries after it.
+    #[test]
+    fn unvisited_store_snapshot_limits_boundary() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 300, "early");
+        let ghost_offset = engine
+            .apply_event(
+                "busy",
+                "TOUCH",
+                json!({"ghost": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "busy", 700, "late");
+        assert!(segment_of(ghost_offset) > first_segment(&engine));
+
+        // A snapshot for an id that is not in engine memory.
+        let ghost = rstmdb_core::Instance::new("ghost", "m", 1, "a", json!({}), ghost_offset);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&ghost, "snap-ghost"))
+            .unwrap();
+
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(pass.segments_deleted > 0, "segments before the ghost go");
+        assert_eq!(
+            first_segment(&engine),
+            segment_of(ghost_offset),
+            "boundary passed a snapshot the scan did not visit"
+        );
     }
 
     /// A replica floor keeps the segment a replica still has to read.
