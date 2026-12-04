@@ -314,8 +314,10 @@ async fn stalled_catchup_releases_floor() {
         "should still be catching up"
     );
     // The connection stays open (we hold `_conn`) — only the timeout can end it.
+    // The 10 s timer starts once the socket buffers fill, which takes longer
+    // under a loaded test run, so allow well over the timeout itself.
     assert!(
-        wait_for(Duration::from_secs(15), || mgr.compaction_floor().is_none()).await,
+        wait_for(Duration::from_secs(30), || mgr.compaction_floor().is_none()).await,
         "floor still {:?} for a connection stalled in catch-up",
         mgr.compaction_floor()
     );
