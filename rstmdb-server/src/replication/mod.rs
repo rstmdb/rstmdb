@@ -4,13 +4,17 @@
 //! The primary streams WAL entries to connected replicas. In async mode, writes
 //! return immediately; in sync mode, the primary waits for ACKs from replicas.
 
+mod cursor;
 pub mod lag_monitor;
 pub mod manager;
 pub mod protocol;
 pub mod replica_client;
 
+pub use cursor::ReplicationCursor;
 pub use manager::ReplicationManager;
-pub use protocol::ReplicationMessage;
+pub use protocol::{
+    ReplicationMessage, SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY, SYNC_CODE_OFFSET_TOO_OLD,
+};
 pub use replica_client::ReplicaClient;
 
 /// Per-replica entry channel capacity.

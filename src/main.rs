@@ -402,15 +402,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let replica_handle = if config.replication.is_replica() {
         let upstream = config.replication.upstream.clone().unwrap();
         let auth_token = config.replication.auth_token.clone();
-        let replica_client = Arc::new(
-            ReplicaClient::new(
-                config.replication.clone(),
-                engine.clone(),
-                upstream,
-                auth_token,
-            )
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
-        );
+        let mut replica_client = ReplicaClient::new(
+            config.replication.clone(),
+            engine.clone(),
+            upstream,
+            auth_token,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        if let Some(ref m) = metrics {
+            replica_client = replica_client.with_metrics(m.clone());
+        }
+        let replica_client = Arc::new(replica_client);
         // Give the server's handler a handle so `REPLICATION_STATUS` requests
         // can read this replica's lag.
         server.set_replica_client(replica_client.clone());

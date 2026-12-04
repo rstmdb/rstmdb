@@ -490,6 +490,32 @@ impl Wal {
         from: WalOffset,
         limit: Option<usize>,
     ) -> Result<Vec<(u64, WalOffset, WalEntry)>, WalError> {
+        self.read_records_with(from, limit, |seq, offset, payload| {
+            Ok((seq, offset, serde_json::from_slice(&payload)?))
+        })
+    }
+
+    /// Like [`Self::read_from`] but returns each record's raw payload (the
+    /// exact JSON bytes `append` wrote) instead of decoding it.
+    pub fn read_payloads_from(
+        &self,
+        from: WalOffset,
+        limit: Option<usize>,
+    ) -> Result<Vec<(u64, WalOffset, Bytes)>, WalError> {
+        self.read_records_with(from, limit, |seq, offset, payload| {
+            Ok((seq, offset, payload))
+        })
+    }
+
+    /// Walks records from `from` and maps each one as it is read, so a decoding
+    /// caller never holds every raw payload in memory at once. I/O statistics
+    /// are only updated when the whole read succeeds.
+    fn read_records_with<T>(
+        &self,
+        from: WalOffset,
+        limit: Option<usize>,
+        mut map: impl FnMut(u64, WalOffset, Bytes) -> Result<T, WalError>,
+    ) -> Result<Vec<T>, WalError> {
         let segments = self.segments.read();
         let mut results = Vec::new();
         let mut remaining = limit.unwrap_or(usize::MAX);
@@ -515,8 +541,7 @@ impl Wal {
                 }
 
                 bytes_read += record.disk_size() as u64;
-                let entry: WalEntry = serde_json::from_slice(&record.payload)?;
-                results.push((record.header.sequence, wal_offset, entry));
+                results.push(map(record.header.sequence, wal_offset, record.payload)?);
 
                 remaining -= 1;
                 if remaining == 0 {
@@ -544,6 +569,52 @@ impl Wal {
     pub fn earliest_offset(&self) -> Option<WalOffset> {
         let segments = self.segments.read();
         segments.keys().next().map(|&id| WalOffset::new(id, 0))
+    }
+
+    /// Returns the sequence number of the first record in the earliest
+    /// segment, or `None` if the WAL holds no records.
+    pub fn earliest_sequence(&self) -> Result<Option<u64>, WalError> {
+        let Some(earliest) = self.earliest_offset() else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_from(earliest, Some(1))?
+            .first()
+            .map(|(seq, _, _)| *seq))
+    }
+
+    /// Verifies that replication can start from the given position without
+    /// needing WAL history that compaction already deleted.
+    ///
+    /// With `from_offset > 0` the offset's segment must still exist. With
+    /// `from_offset == 0` the replica resumes after `last_sequence`, so the
+    /// earliest retained record must be at most `last_sequence + 1`.
+    pub fn check_replication_start(
+        &self,
+        from_offset: u64,
+        last_sequence: u64,
+    ) -> Result<(), WalError> {
+        if from_offset > 0 {
+            if let Some(earliest) = self.earliest_offset() {
+                if WalOffset::from_u64(from_offset).segment_id() < earliest.segment_id() {
+                    return Err(WalError::OffsetTooOld {
+                        requested: from_offset,
+                        earliest: earliest.as_u64(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        if let Some(earliest) = self.earliest_sequence()? {
+            let requested = last_sequence.saturating_add(1);
+            if earliest > requested {
+                return Err(WalError::SequenceTooOld {
+                    requested,
+                    earliest,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Returns the latest offset.
@@ -688,6 +759,64 @@ mod tests {
         WalConfig::new(dir)
             .with_segment_size(4096) // Small segments for testing
             .with_fsync_policy(FsyncPolicy::EveryWrite)
+    }
+
+    #[test]
+    fn read_payloads_from_returns_appended_bytes() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        let mut appended = Vec::new();
+        for i in 0..3 {
+            let entry = WalEntry::CreateInstance {
+                instance_id: format!("i-{i}"),
+                machine: "order".to_string(),
+                version: 1,
+                initial_state: "created".to_string(),
+                initial_ctx: serde_json::json!({ "x": 7.296_267_179_458_751e-246_f64 }),
+                idempotency_key: None,
+            };
+            let (seq, off) = wal.append(&entry).unwrap();
+            appended.push((seq, off, serde_json::to_vec(&entry).unwrap()));
+        }
+        let raw = wal.read_payloads_from(appended[1].1, None).unwrap();
+        assert_eq!(raw.len(), 2);
+        for ((seq, off, payload), (eseq, eoff, ebytes)) in raw.iter().zip(&appended[1..]) {
+            assert_eq!((seq, off), (eseq, eoff));
+            assert_eq!(payload.as_ref(), ebytes.as_slice());
+        }
+        // read_from decodes the same records.
+        assert_eq!(wal.read_from(appended[1].1, None).unwrap().len(), 2);
+    }
+
+    /// `read_from` keeps its pre-existing accounting: a record that fails to
+    /// decode returns the error without counting the read in `stats()`.
+    #[test]
+    fn read_from_decode_error_does_not_bump_stats() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        let (_, first) = wal.append(&small_entry(0)).unwrap();
+        {
+            let mut current = wal.current_segment.lock();
+            let seg = current.as_mut().unwrap();
+            seg.append(&WalRecord::new(
+                crate::entry::WalEntryType::ApplyEvent,
+                2,
+                Bytes::from_static(b"not json"),
+            ))
+            .unwrap();
+            seg.sync().unwrap();
+        }
+        let before = wal.stats();
+        assert!(matches!(wal.read_from(first, None), Err(WalError::Json(_))));
+        let after = wal.stats();
+        assert_eq!(after.reads, before.reads);
+        assert_eq!(after.bytes_read, before.bytes_read);
+
+        // The raw-payload reader does not decode, so it succeeds and counts.
+        let raw = wal.read_payloads_from(first, None).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[1].2.as_ref(), b"not json");
+        assert_eq!(wal.stats().reads, before.reads + 1);
     }
 
     #[test]
@@ -836,6 +965,98 @@ mod tests {
         // Verify all entries can still be read
         let entries = wal.read_from(WalOffset::new(1, 0), None).unwrap();
         assert_eq!(entries.len(), 20);
+    }
+
+    fn small_entry(i: usize) -> WalEntry {
+        WalEntry::ApplyEvent {
+            instance_id: "i-1".to_string(),
+            event: format!("E{}", i),
+            from_state: "s1".to_string(),
+            to_state: "s2".to_string(),
+            payload: serde_json::json!({"data": "test payload"}),
+            ctx: serde_json::json!({}),
+            event_id: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn small_segment_config(dir: &Path) -> WalConfig {
+        WalConfig::new(dir)
+            .with_segment_size(256)
+            .with_fsync_policy(FsyncPolicy::EveryWrite)
+    }
+
+    /// Appends until at least 3 segments exist, then compacts everything
+    /// before the latest offset. Returns the offset of the first append.
+    fn compacted_wal(wal: &Wal) -> u64 {
+        let mut first = None;
+        let mut i = 0;
+        while wal.segment_ids().len() < 3 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            first.get_or_insert(off.as_u64());
+            i += 1;
+        }
+        let latest = wal.latest_offset().unwrap();
+        assert!(wal.compact_before(latest).unwrap() >= 1);
+        first.unwrap()
+    }
+
+    #[test]
+    fn earliest_sequence_empty_wal_is_none() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        assert_eq!(wal.earliest_sequence().unwrap(), None);
+    }
+
+    #[test]
+    fn check_replication_start_ok_before_compaction() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        let mut first = None;
+        for i in 0..200 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            first.get_or_insert(off.as_u64());
+        }
+        assert!(wal.check_replication_start(0, 0).is_ok());
+        assert!(wal.check_replication_start(first.unwrap(), 0).is_ok());
+    }
+
+    #[test]
+    fn check_replication_start_rejects_compacted_offset() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        let first = compacted_wal(&wal);
+
+        match wal.check_replication_start(first, 0) {
+            Err(WalError::OffsetTooOld { requested, .. }) => assert_eq!(requested, first),
+            other => panic!("expected OffsetTooOld, got {:?}", other),
+        }
+
+        let earliest = wal.earliest_offset().unwrap();
+        assert!(wal
+            .check_replication_start(earliest.as_u64() + 1, 0)
+            .is_ok());
+    }
+
+    #[test]
+    fn check_replication_start_rejects_compacted_sequence() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        compacted_wal(&wal);
+
+        let earliest = wal.earliest_sequence().unwrap().unwrap();
+        assert!(earliest > 1);
+        match wal.check_replication_start(0, 0) {
+            Err(WalError::SequenceTooOld {
+                requested,
+                earliest: e,
+            }) => {
+                assert_eq!(requested, 1);
+                assert_eq!(e, earliest);
+            }
+            other => panic!("expected SequenceTooOld, got {:?}", other),
+        }
+        assert!(wal.check_replication_start(0, earliest - 1).is_ok());
     }
 
     #[test]

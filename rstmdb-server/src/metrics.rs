@@ -57,6 +57,10 @@ pub struct Metrics {
     pub wal_size_bytes: Gauge,
     /// Whether the WAL is writable (1 = writable, 0 = detached/fail-closed).
     pub wal_writable: Gauge,
+    /// Whether replication has halted for good (1 = halted, 0 = running).
+    pub replication_halted: Gauge,
+    /// Why replication halted, if it did; reported by `/health`.
+    replication_error: Arc<parking_lot::Mutex<Option<String>>>,
     /// Optional WAL handle used by `/health`, `/healthz`, and `/metrics` to
     /// reflect live WAL detachment even before a write fails.
     wal: Arc<std::sync::OnceLock<Arc<rstmdb_wal::Wal>>>,
@@ -199,6 +203,12 @@ impl Metrics {
         wal_writable.set(1.0);
         registry.register(Box::new(wal_writable.clone()))?;
 
+        let replication_halted = Gauge::with_opts(Opts::new(
+            "rstmdb_replication_halted",
+            "Whether replication has halted and needs operator action (1 = halted, 0 = running)",
+        ))?;
+        registry.register(Box::new(replication_halted.clone()))?;
+
         let wal_bytes_written_total = Counter::with_opts(Opts::new(
             "rstmdb_wal_bytes_written_total",
             "Total bytes written to WAL",
@@ -299,6 +309,8 @@ impl Metrics {
             wal_segments,
             wal_size_bytes,
             wal_writable,
+            replication_halted,
+            replication_error: Arc::new(parking_lot::Mutex::new(None)),
             wal: Arc::new(std::sync::OnceLock::new()),
             wal_bytes_written_total,
             wal_bytes_read_total,
@@ -321,6 +333,23 @@ impl Metrics {
     /// WAL writability directly.
     pub fn set_wal(&self, wal: Arc<rstmdb_wal::Wal>) {
         let _ = self.wal.set(wal);
+    }
+
+    /// Records (or clears) the reason replication halted, driving the
+    /// `rstmdb_replication_halted` gauge and the health endpoints.
+    pub fn set_replication_error(&self, reason: Option<String>) {
+        self.replication_halted
+            .set(if reason.is_some() { 1.0 } else { 0.0 });
+        *self.replication_error.lock() = reason;
+    }
+
+    /// Overall health: the WAL check takes precedence over a replication halt.
+    pub fn check_health(&self) -> Result<(), String> {
+        self.check_wal_health()?;
+        match self.replication_error.lock().as_ref() {
+            Some(reason) => Err(format!("replication halted: {}", reason)),
+            None => Ok(()),
+        }
     }
 
     /// Checks whether the WAL is writable, updating `rstmdb_wal_writable`.
@@ -514,7 +543,7 @@ async fn handle_request(
                 .body(Full::new(Bytes::from(body)))
                 .unwrap()
         }
-        "/health" | "/healthz" => match metrics.check_wal_health() {
+        "/health" | "/healthz" => match metrics.check_health() {
             Ok(()) => Response::builder()
                 .status(StatusCode::OK)
                 .body(Full::new(Bytes::from("OK")))
@@ -576,6 +605,33 @@ mod tests {
         assert!(encoded_str.contains("rstmdb_requests_total"));
         assert!(encoded_str.contains("rstmdb_errors_total"));
         assert!(encoded_str.contains("rstmdb_request_duration_seconds"));
+    }
+
+    #[test]
+    fn health_reports_replication_halted() {
+        let metrics = Metrics::new().unwrap();
+        assert!(metrics.check_health().is_ok());
+        metrics.set_replication_error(Some("OFFSET_TOO_OLD".to_string()));
+        let err = metrics.check_health().unwrap_err();
+        assert_eq!(err, "replication halted: OFFSET_TOO_OLD");
+        metrics.set_replication_error(None);
+        assert!(metrics.check_health().is_ok());
+    }
+
+    #[test]
+    fn replication_halted_gauge_toggles() {
+        let metrics = Metrics::new().unwrap();
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 0"));
+        metrics.set_replication_error(Some("x".to_string()));
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 1"));
+        metrics.set_replication_error(None);
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 0"));
     }
 
     #[test]

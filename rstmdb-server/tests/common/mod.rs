@@ -69,6 +69,9 @@ pub struct PrimaryOpts {
     /// client commands.
     pub client_auth_required: bool,
     pub client_auth_token_hashes: Vec<String>,
+    /// WAL segment size in bytes for the primary. Small values let tests force
+    /// multiple segments so compaction has something to delete.
+    pub segment_size: u64,
 }
 
 impl Default for PrimaryOpts {
@@ -84,6 +87,7 @@ impl Default for PrimaryOpts {
             auth_token_hashes: Vec::new(),
             client_auth_required: false,
             client_auth_token_hashes: Vec::new(),
+            segment_size: 4 * 1024 * 1024,
         }
     }
 }
@@ -101,6 +105,9 @@ pub struct ReplicaOpts {
     pub reconnect_delay_secs: u64,
     /// Max reconnect delay (seconds). Default 1.
     pub reconnect_max_delay_secs: u64,
+    /// Cursor persist cadence `(every_entries, every)` passed to
+    /// `ReplicaClient::with_cursor_persist`. `None` keeps the client default.
+    pub cursor_persist: Option<(u64, Duration)>,
 }
 
 impl Default for ReplicaOpts {
@@ -110,7 +117,24 @@ impl Default for ReplicaOpts {
             auth_token: None,
             reconnect_delay_secs: 0,
             reconnect_max_delay_secs: 1,
+            cursor_persist: None,
         }
+    }
+}
+
+impl ReplicaNode {
+    /// Clean shutdown: signals the client and waits for its task to finish,
+    /// so its shutdown-time cursor persist has completed on return.
+    pub async fn stop(self) {
+        let _ = self.shutdown_tx.send(());
+        let _ = self._client_handle.await;
+    }
+
+    /// Simulates a crash: aborts the client task without a shutdown signal,
+    /// so nothing is persisted on the way out.
+    pub async fn kill(self) {
+        self._client_handle.abort();
+        let _ = self._client_handle.await;
     }
 }
 
@@ -154,7 +178,7 @@ impl Cluster {
     pub async fn spawn_primary_with(addr: SocketAddr, opts: PrimaryOpts) -> PrimaryNode {
         let wal_dir = TempDir::new().unwrap();
         let wal_config = WalConfig::new(wal_dir.path())
-            .with_segment_size(4 * 1024 * 1024)
+            .with_segment_size(opts.segment_size)
             .with_fsync_policy(FsyncPolicy::Never);
         let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -271,13 +295,17 @@ impl Cluster {
             ..Default::default()
         };
 
-        let client = ReplicaClient::new(
+        let mut client = ReplicaClient::new(
             repl_config,
             engine.clone(),
             primary_addr.to_string(),
             opts.auth_token,
         )
-        .unwrap();
+        .unwrap()
+        .with_metrics(metrics.clone());
+        if let Some((every_entries, every)) = opts.cursor_persist {
+            client = client.with_cursor_persist(every_entries, every);
+        }
 
         let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
         let client_arc = Arc::new(client);
@@ -372,6 +400,19 @@ impl Cluster {
     /// Asserts that every replica mirrors the primary's in-memory state:
     /// same machines, same instance IDs with same state + context.
     pub fn assert_parity(&self) {
+        self.assert_parity_impl(true);
+    }
+
+    /// Like [`Self::assert_parity`] but ignores `last_wal_offset`. A replica
+    /// restarted on an existing WAL replays it with LOCAL offsets (see
+    /// `StateMachineEngine::apply_replicated_entry`), so instances it held
+    /// before the restart keep local offsets until the primary touches them
+    /// again; they only match the primary's when both WALs share a layout.
+    pub fn assert_parity_after_restart(&self) {
+        self.assert_parity_impl(false);
+    }
+
+    fn assert_parity_impl(&self, check_offsets: bool) {
         let primary_machines = self.primary.engine.list_machines();
         let primary_instances = self.primary.engine.get_all_instances();
 
@@ -424,11 +465,13 @@ impl Cluster {
                     idx, replica_inst.id
                 );
                 // wal_offset should match too — the primary_offset fix
-                assert_eq!(
-                    pi.last_wal_offset, replica_inst.last_wal_offset,
-                    "replica #{} instance {} wal_offset mismatch",
-                    idx, replica_inst.id
-                );
+                if check_offsets {
+                    assert_eq!(
+                        pi.last_wal_offset, replica_inst.last_wal_offset,
+                        "replica #{} instance {} wal_offset mismatch",
+                        idx, replica_inst.id
+                    );
+                }
             }
         }
     }
@@ -461,6 +504,8 @@ pub struct ReplicationProbe {
     pub sync_ok: Option<bool>,
     /// Error string from the sync response (populated on rejection).
     pub sync_error: Option<String>,
+    /// Machine-readable `code` from the sync response (e.g. `OFFSET_TOO_OLD`).
+    pub sync_code: Option<String>,
     /// WAL entries the primary streamed back during the collection window.
     pub entries: Vec<ReplicationMessage>,
 }
@@ -479,12 +524,24 @@ pub async fn probe_replication_stream(
     auth_token: Option<String>,
     collect_for: Duration,
 ) -> ReplicationProbe {
+    probe_replication_stream_from(addr, auth_token, 0, 0, collect_for).await
+}
+
+/// Like [`probe_replication_stream`] but announces an arbitrary resume position
+/// (`last_sequence`, `last_primary_offset`) in the handshake.
+pub async fn probe_replication_stream_from(
+    addr: SocketAddr,
+    auth_token: Option<String>,
+    last_sequence: u64,
+    last_primary_offset: u64,
+    collect_for: Duration,
+) -> ReplicationProbe {
     let mut stream = TcpStream::connect(addr).await.expect("connect to primary");
 
     let auth = ReplicationMessage::ReplicateAuth {
         auth_token,
-        last_sequence: 0,
-        last_primary_offset: 0,
+        last_sequence,
+        last_primary_offset,
     };
     stream
         .write_all(&Encoder::encode_raw(&auth.to_bytes().unwrap()))
@@ -496,6 +553,7 @@ pub async fn probe_replication_stream(
     let mut probe = ReplicationProbe {
         sync_ok: None,
         sync_error: None,
+        sync_code: None,
         entries: Vec::new(),
     };
 
@@ -514,9 +572,12 @@ pub async fn probe_replication_stream(
         decoder.extend(&buf[..n]);
         while let Ok(Some(payload)) = decoder.decode_raw() {
             match ReplicationMessage::from_bytes(&payload) {
-                Ok(ReplicationMessage::ReplicateSyncResponse { ok, error, .. }) => {
+                Ok(ReplicationMessage::ReplicateSyncResponse {
+                    ok, error, code, ..
+                }) => {
                     probe.sync_ok = Some(ok);
                     probe.sync_error = error;
+                    probe.sync_code = code;
                 }
                 Ok(other) => probe.entries.push(other),
                 Err(_) => {}

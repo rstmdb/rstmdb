@@ -7,12 +7,14 @@
 use crate::auth::TokenValidator;
 use crate::config::{ReplicationConfig, ReplicationMode};
 use crate::metrics::Metrics;
-use crate::replication::protocol::ReplicationMessage;
+use crate::replication::protocol::{
+    ReplicationMessage, SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY, SYNC_CODE_OFFSET_TOO_OLD,
+};
 use crate::stream::MaybeTlsStream;
 use dashmap::DashMap;
 use rstmdb_core::StateMachineEngine;
 use rstmdb_protocol::{Decoder, Encoder};
-use rstmdb_wal::WalOffset;
+use rstmdb_wal::{WalError, WalOffset};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{split, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -300,6 +302,7 @@ impl ReplicationManager {
                     ok: false,
                     primary_sequence: 0,
                     error: Some("authentication failed".to_string()),
+                    code: None,
                 };
                 let _ = Self::send_message(&mut stream, &resp).await;
                 return;
@@ -312,11 +315,92 @@ impl ReplicationManager {
             self.next_replica_id.fetch_add(1, Ordering::Relaxed)
         );
 
+        // Refuse a resume offset past our WAL head. The replica's cursor was
+        // recorded against a different primary (typically the old primary
+        // before a failover); offsets are not comparable across primaries, and
+        // streaming from it would make the replica drop our writes below that
+        // offset as duplicates.
+        let head = self
+            .engine
+            .wal()
+            .latest_offset()
+            .map(|o| o.as_u64())
+            .unwrap_or(0);
+        if last_primary_offset > 0 && last_primary_offset > head {
+            tracing::warn!(
+                "Rejecting replica {}: resume offset {} is past this primary's WAL head {} \
+                 (cursor from a different primary?)",
+                replica_id,
+                last_primary_offset,
+                head
+            );
+            let resp = ReplicationMessage::ReplicateSyncResponse {
+                ok: false,
+                primary_sequence,
+                error: Some(format!(
+                    "replica resume offset {} is past this primary's WAL head {}; \
+                     the replica's cursor was recorded against a different primary",
+                    last_primary_offset, head
+                )),
+                code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
+            };
+            let _ = Self::send_message(&mut stream, &resp).await;
+            return;
+        }
+
+        // Refuse a start position whose history compaction already deleted.
+        // Streaming from the earliest remaining segment instead would leave the
+        // replica silently missing data (#28).
+        match self
+            .engine
+            .wal()
+            .check_replication_start(last_primary_offset, last_sequence)
+        {
+            Ok(()) => {}
+            Err(e @ (WalError::OffsetTooOld { .. } | WalError::SequenceTooOld { .. })) => {
+                let (requested, earliest) = match &e {
+                    WalError::OffsetTooOld {
+                        requested,
+                        earliest,
+                    }
+                    | WalError::SequenceTooOld {
+                        requested,
+                        earliest,
+                    } => (*requested, *earliest),
+                    _ => unreachable!(),
+                };
+                tracing::warn!(
+                    "Rejecting replica {}: requested={}, earliest={} ({})",
+                    replica_id,
+                    requested,
+                    earliest,
+                    e
+                );
+                let resp = ReplicationMessage::ReplicateSyncResponse {
+                    ok: false,
+                    primary_sequence,
+                    error: Some(e.to_string()),
+                    code: Some(SYNC_CODE_OFFSET_TOO_OLD.to_string()),
+                };
+                let _ = Self::send_message(&mut stream, &resp).await;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Replica {} start-position check failed, closing connection: {}",
+                    replica_id,
+                    e
+                );
+                return;
+            }
+        }
+
         // Send sync response
         let resp = ReplicationMessage::ReplicateSyncResponse {
             ok: true,
             primary_sequence,
             error: None,
+            code: None,
         };
         if Self::send_message(&mut stream, &resp).await.is_err() {
             return;
@@ -549,11 +633,7 @@ impl ReplicationManager {
     where
         W: AsyncWrite + Unpin,
     {
-        let entries = self
-            .engine
-            .wal()
-            .read_from(WalOffset::from_u64(from_offset), None)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let entries = self.read_catchup_entries(from_offset, last_sequence, || {})?;
 
         let mut max_offset = from_offset;
         let mut sent = 0;
@@ -599,6 +679,37 @@ impl ReplicationManager {
         }
 
         Ok(max_offset)
+    }
+
+    /// Reads every WAL entry a catch-up pass may send, and proves the read did
+    /// not start past history that compaction deleted.
+    ///
+    /// The start-position check runs AFTER the read, not before: a check that
+    /// passes and then releases the segments lock leaves a window in which
+    /// `compact_before` can delete `from_offset`'s segment, and the read would
+    /// then silently begin at the next segment (a gap the offset filter cannot
+    /// see). Segments are only ever removed from the front, and the earliest
+    /// sequence only grows, so a check that passes after the read proves the
+    /// required history still existed during the read. A compaction landing
+    /// between the read and the check can only cause a spurious rejection (the
+    /// replica reconnects and is judged afresh), never a gap.
+    ///
+    /// `between_read_and_check` is a no-op in production; tests use it to put
+    /// a compaction into that window.
+    fn read_catchup_entries(
+        &self,
+        from_offset: u64,
+        last_sequence: u64,
+        between_read_and_check: impl FnOnce(),
+    ) -> Result<Vec<(u64, WalOffset, rstmdb_wal::WalEntry)>, std::io::Error> {
+        let wal = self.engine.wal();
+        let entries = wal
+            .read_from(WalOffset::from_u64(from_offset), None)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        between_read_and_check();
+        wal.check_replication_start(from_offset, last_sequence)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(entries)
     }
 
     /// Sends a single replication message over any async stream using RCPX framing.
@@ -749,4 +860,114 @@ fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstmdb_wal::{FsyncPolicy, WalConfig};
+    use serde_json::json;
+
+    /// Builds an engine whose WAL spans several small segments. Returns the
+    /// engine and the offset of the first instance write.
+    fn multi_segment_engine(dir: &std::path::Path) -> (Arc<StateMachineEngine>, u64) {
+        let wal_config = WalConfig::new(dir)
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::Never);
+        let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
+        engine
+            .put_machine(
+                "m",
+                1,
+                &json!({
+                    "states": ["a", "b"],
+                    "initial": "a",
+                    "transitions": [{"from": "a", "event": "GO", "to": "b"}]
+                }),
+            )
+            .unwrap();
+        let mut first_seq = 0;
+        for i in 0..300 {
+            // `create_instance` returns the WAL sequence, not the offset.
+            let (_, seq) = engine
+                .create_instance(&format!("i-{i}"), "m", 1, json!({ "i": i }), None)
+                .unwrap();
+            if i == 0 {
+                first_seq = seq;
+            }
+        }
+        let first = engine
+            .wal()
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap()
+            .into_iter()
+            .find(|(seq, _, _)| *seq == first_seq)
+            .unwrap()
+            .1
+            .as_u64();
+        (engine, first)
+    }
+
+    fn manager_for(engine: Arc<StateMachineEngine>) -> Arc<ReplicationManager> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        ReplicationManager::new(ReplicationConfig::default(), engine, rx, None, None)
+    }
+
+    /// Compaction landing after the start position was validated but before
+    /// the WAL read must not let the read silently begin at a later segment.
+    #[tokio::test]
+    async fn catchup_read_fails_when_compaction_races_offset_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let res = mgr.read_catchup_entries(first, 1, || {
+            let wal = engine.wal();
+            assert!(wal.compact_before(wal.latest_offset().unwrap()).unwrap() >= 1);
+        });
+        assert!(res.is_err(), "catch-up read skipped compacted history");
+    }
+
+    /// Same race on the no-cursor (sequence) path.
+    #[tokio::test]
+    async fn catchup_read_fails_when_compaction_races_sequence_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, _) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let res = mgr.read_catchup_entries(0, 0, || {
+            let wal = engine.wal();
+            assert!(wal.compact_before(wal.latest_offset().unwrap()).unwrap() >= 1);
+        });
+        assert!(res.is_err(), "catch-up read skipped compacted history");
+    }
+
+    /// Without compaction the helper returns everything after the cursor.
+    #[tokio::test]
+    async fn catchup_read_returns_entries_without_compaction() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let entries = mgr.read_catchup_entries(first, 1, || {}).unwrap();
+        let all = engine
+            .wal()
+            .read_from(WalOffset::from_u64(first), None)
+            .unwrap();
+        assert_eq!(entries.first().unwrap().1.as_u64(), first);
+        assert_eq!(entries.len(), all.len());
+        assert!(entries.len() >= 300);
+    }
+
+    #[tokio::test]
+    async fn catchup_read_rechecks_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let wal = engine.wal();
+        let deleted = wal.compact_before(wal.latest_offset().unwrap()).unwrap();
+        assert!(deleted >= 1);
+
+        let mgr = manager_for(engine.clone());
+        let mut out: Vec<u8> = Vec::new();
+        let res = mgr.send_catchup_pass(&mut out, 1, first).await;
+        assert!(res.is_err());
+        assert!(out.is_empty());
+    }
 }
