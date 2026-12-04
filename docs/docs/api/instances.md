@@ -60,10 +60,12 @@ Creates a new instance of a state machine.
 | Code | Description |
 |------|-------------|
 | `MACHINE_NOT_FOUND` | Machine or version doesn't exist |
-| `INSTANCE_EXISTS` | Instance ID already in use (or was deleted and `allow_instance_recreate` is `false`) |
+| `INSTANCE_EXISTS` | Instance ID already in use (or was deleted, its tombstone is still kept, and `allow_instance_recreate` is `false`) |
 
 :::tip Instance Re-creation
 By default, you can re-create an instance with the same ID after it has been deleted. The new instance starts fresh with the initial state. This behavior can be disabled by setting `storage.allow_instance_recreate: false` in the server configuration.
+
+Once a tombstone is purged (see [Tombstone Retention](../concepts/instances#tombstone-retention)), creating an instance with that ID succeeds even when `allow_instance_recreate` is `false`, and a `CREATE_INSTANCE` retry with the old idempotency key creates a new instance. With `allow_instance_recreate: false` and no explicit `storage.tombstone_retention_secs`, tombstones are never purged, so IDs are never reused.
 :::
 
 ---
@@ -226,14 +228,15 @@ Soft-deletes an instance.
 - `APPLY_EVENT` returns `INSTANCE_NOT_FOUND` for deleted instances
 - Excluded from `LIST_INSTANCES` results
 - Can be re-created with the same ID using `CREATE_INSTANCE` (when `storage.allow_instance_recreate` is `true`, which is the default)
-- Physically removed during compaction
-- Deleting an already-deleted instance is idempotent (returns success)
+- Kept as a tombstone for `storage.tombstone_retention_secs` (24 hours by default; forever when `allow_instance_recreate` is `false` and no retention is set), then purged
+- Deleting an already-deleted instance is idempotent (returns success) while its tombstone is kept
+- Deleting a purged instance returns `INSTANCE_NOT_FOUND`
 
 ### Errors
 
 | Code | Description |
 |------|-------------|
-| `INSTANCE_NOT_FOUND` | Instance doesn't exist |
+| `INSTANCE_NOT_FOUND` | Instance doesn't exist, or its tombstone was purged |
 
 ---
 

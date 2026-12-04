@@ -400,6 +400,7 @@ To reset a replicated cluster, stop all nodes, delete each node's `data_dir`, an
 - **Split-brain risk during partition** — if the old primary is alive but unreachable from the replicas, promoting a replica without fencing the old primary produces two writers. Both accept writes and diverge. Always fence first.
 - **No partial replication** — every replica mirrors the entire dataset; no per-machine sharding.
 - **`FLUSH_ALL` is not available with replication** — the operation is not replicated, so it would clear the primary while leaving replicas holding the old data (silent divergence). The server therefore **refuses to start** if `storage.allow_flush_all: true` is combined with any replication role. See [`FLUSH_ALL` and replication](#flush_all-and-replication) below.
+- **Tombstone retention on replicas** — each replica runs its own [tombstone retention](../concepts/instances#tombstone-retention) sweep, but purges memory only; snapshot files belong to the primary. A delete in the WAL carries no timestamp, so when a replica restarts and replays a delete from its WAL, that tombstone's retention clock starts again from the restart. A replica that restarts more often than the retention window keeps those tombstones longer than the primary does. Purging does not shrink a replica's disk either: replicas do not compact their WAL (issue #27).
 
 See the [roadmap](../roadmap) for the planned failover work (Phase 2 hooks, Phase 3 Raft).
 

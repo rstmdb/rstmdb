@@ -60,6 +60,13 @@ storage:
   # retry with it is applied again. Use the same value on primary and replicas.
   max_idempotency_keys_per_instance: 1000
 
+  # Seconds a deleted instance (tombstone) is kept before it is purged
+  # (0 = keep forever). When unset: 86400 (24 h) if allow_instance_recreate is
+  # true, forever if it is false, so deleted IDs are never reused.
+  # WARNING: an explicit non-zero value with allow_instance_recreate: false
+  # lets a deleted ID be re-created once the window has passed.
+  # tombstone_retention_secs: 86400
+
 # Authentication settings
 auth:
   # Require authentication
@@ -185,6 +192,7 @@ All configuration options can be set via environment variables:
 | `RSTMDB_ALLOW_INSTANCE_RECREATE` | `storage.allow_instance_recreate` | `true` |
 | `RSTMDB_ALLOW_FLUSH_ALL` | `storage.allow_flush_all` | `false` |
 | `RSTMDB_MAX_IDEMPOTENCY_KEYS_PER_INSTANCE` | `storage.max_idempotency_keys_per_instance` | `1000` |
+| `RSTMDB_TOMBSTONE_RETENTION_SECS` | `storage.tombstone_retention_secs` | unset: `86400`, or `0` (forever) when `allow_instance_recreate` is `false` |
 
 ### Authentication
 
