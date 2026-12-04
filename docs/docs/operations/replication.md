@@ -271,26 +271,37 @@ The replica deduplicates using `last_applied_primary_offset` so overlap between 
 
 :::note
 Catching up a replica from an empty WAL involves sending the entire primary WAL over the network. For large WALs, consider seeding the replica's `storage.data_dir` from a recent primary snapshot + WAL copy, then starting replication. Once connected, only the delta streams.
+
+Once the primary has compacted its WAL, seeding from a backup is the only way to add a replica: a replica with an empty data directory asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`.
 :::
 
 ## Replica fell behind compacted history
 
 The primary compacts its WAL, so a replica that was disconnected for long enough may ask for history that no longer exists. The primary then refuses the connection with the code `OFFSET_TOO_OLD`. This only happens to a replica that was disconnected while the primary compacted, or to a brand-new replica that connects after compaction has removed the start of the log.
 
+A replica that has a cursor (see below) is checked exactly. A replica without one (for example the first start after upgrading from a version that did not write a cursor) is checked by sequence number, and that check is approximate under concurrent writes on the primary.
+
 The replica does not retry in a loop. It logs an error, stops replicating, and reports itself unhealthy until it is rebuilt:
 
 - `/health` and `/healthz` return `503` with the body `replication halted: <reason>`. If the WAL check also fails, the WAL error is reported first.
 - The `rstmdb_replication_halted` gauge is `1` (it is `0` while replication runs).
+- `REPLICATION_STATUS` returns the reason in its `halted` field, and its lag fields count against the primary's position from the refused handshake, so a halted replica does not look caught up.
+
+Because `/healthz` also returns `503` while halted, use `/health` as the readiness probe. If `/healthz` is your liveness probe, expect the orchestrator to restart a halted replica repeatedly; each restart halts again until the replica is rebuilt.
 
 The same halt applies if the replica detects that its local WAL has diverged from the primary's. Any other handshake failure, such as a bad auth token, still retries with backoff.
 
 To recover:
 
 1. Stop the replica.
-2. Restore a fresh primary backup into the replica's `storage.data_dir`, or wipe the directory so the replica re-seeds from the primary.
+2. Restore a recent primary backup (snapshots + WAL) into the replica's `storage.data_dir`. Emptying the directory does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
 3. Start the replica.
 
-Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL. Do not copy it, or a data directory that contains it, from one replica to another.
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
+
+If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
+
+When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
 ## Observability
 
@@ -323,6 +334,10 @@ rstmdb_replication_halted == 1
 # Slow-replica thrash — disconnects per minute
 rate(rstmdb_replication_slow_replica_disconnects_total[1m]) > 0
 ```
+
+### REPLICATION_STATUS
+
+On a replica, `REPLICATION_STATUS` returns `role`, `upstream`, `last_applied_sequence`, `primary_sequence`, `lag_entries`, `lag_seconds` and `halted`. `halted` is `null` while replication runs, and the reason string once the replica has stopped for good (see [Replica fell behind compacted history](#replica-fell-behind-compacted-history)).
 
 ### Logs
 
@@ -366,7 +381,7 @@ To reset a replicated cluster, stop all nodes, delete each node's `data_dir`, an
 ## Limitations
 
 - **Single primary** — no automatic failover or leader election. This is deferred to Phase 3 (Raft consensus) because safe promotion without a consensus layer requires external fencing to avoid split-brain.
-- **No in-band promotion** — a running replica cannot be promoted to primary at runtime. To change roles today, operators must **(a)** fence the old primary (stop it / drop its network / revoke its writes), **(b)** stop the chosen replica, **(c)** restart it with `replication.role: primary` in its config, and **(d)** update every other replica's `replication.upstream` to point at the new primary and restart them. There is no built-in orchestration for this — use your own runbook or scheduler (Kubernetes StatefulSet, systemd, etc.).
+- **No in-band promotion** — a running replica cannot be promoted to primary at runtime. To change roles today, operators must **(a)** fence the old primary (stop it / drop its network / revoke its writes), **(b)** stop the chosen replica, **(c)** restart it with `replication.role: primary` in its config, and **(d)** update every other replica's `replication.upstream` to point at the new primary, delete `wal/replication_cursor.json` on each re-pointed replica and on the promoted node, and restart them. The cursor holds offsets on the old primary's WAL, which mean nothing on the new one. There is no built-in orchestration for this — use your own runbook or scheduler (Kubernetes StatefulSet, systemd, etc.).
 - **Split-brain risk during partition** — if the old primary is alive but unreachable from the replicas, promoting a replica without fencing the old primary produces two writers. Both accept writes and diverge. Always fence first.
 - **No partial replication** — every replica mirrors the entire dataset; no per-machine sharding.
 - **`FLUSH_ALL` is not available with replication** — the operation is not replicated, so it would clear the primary while leaving replicas holding the old data (silent divergence). The server therefore **refuses to start** if `storage.allow_flush_all: true` is combined with any replication role. See [`FLUSH_ALL` and replication](#flush_all-and-replication) below.
