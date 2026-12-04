@@ -151,6 +151,13 @@ pub struct Wal {
     /// Set once the open segment is found deleted or replaced on disk:
     /// `(path, reason)`. Every append is refused from then on.
     detached: std::sync::OnceLock<(String, String)>,
+    /// Start offset of the last record in the newest compacted-away segment.
+    compacted_through: Mutex<Option<u64>>,
+    /// Serializes `compact_before`: marker computation, marker store/clear and
+    /// segment deletion form one critical section, so a concurrent call can
+    /// never leave the marker below the newest deleted segment's last record.
+    /// Never taken while holding `current_segment` (append paths don't use it).
+    compaction_lock: Mutex<()>,
     /// I/O statistics counters.
     stats_bytes_written: AtomicU64,
     stats_bytes_read: AtomicU64,
@@ -202,6 +209,8 @@ impl Wal {
             writes_since_sync: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             detached: std::sync::OnceLock::new(),
+            compacted_through: Mutex::new(crate::marker::load(&config.dir)),
+            compaction_lock: Mutex::new(()),
             stats_bytes_written: AtomicU64::new(0),
             stats_bytes_read: AtomicU64::new(0),
             stats_writes: AtomicU64::new(0),
@@ -571,6 +580,12 @@ impl Wal {
         segments.keys().next().map(|&id| WalOffset::new(id, 0))
     }
 
+    /// Start offset of the last record in the newest segment ever deleted by
+    /// [`compact_before`](Self::compact_before) (persisted across reopen).
+    pub fn compacted_through(&self) -> Option<u64> {
+        *self.compacted_through.lock()
+    }
+
     /// Returns the sequence number of the first record in the earliest
     /// segment, or `None` if the WAL holds no records.
     pub fn earliest_sequence(&self) -> Result<Option<u64>, WalError> {
@@ -596,7 +611,9 @@ impl Wal {
     ) -> Result<(), WalError> {
         if from_offset > 0 {
             if let Some(earliest) = self.earliest_offset() {
-                if WalOffset::from_u64(from_offset).segment_id() < earliest.segment_id() {
+                if WalOffset::from_u64(from_offset).segment_id() < earliest.segment_id()
+                    && Some(from_offset) != self.compacted_through()
+                {
                     return Err(WalError::OffsetTooOld {
                         requested: from_offset,
                         earliest: earliest.as_u64(),
@@ -641,6 +658,9 @@ impl Wal {
         // detached, in-memory segment paths can point to restored backup files.
         self.check_writable()?;
 
+        // Held for the whole call (see `compaction_lock`).
+        let _compaction = self.compaction_lock.lock();
+
         let target_segment_id = before_offset.segment_id();
 
         // Find segments to delete (all segments before the target)
@@ -655,6 +675,54 @@ impl Wal {
 
         if segments_to_delete.is_empty() {
             return Ok(0);
+        }
+
+        // Persist the marker (last record of the highest deleted segment that
+        // has records) before removing any segment file. If a candidate segment
+        // cannot be read, the marker is cleared instead: falling back to an
+        // older record would let a cursor there skip deleted entries, while a
+        // cleared marker only causes a spurious OFFSET_TOO_OLD at the boundary.
+        let marker: Result<Option<u64>, ()> = {
+            let segments = self.segments.read();
+            let mut found = Ok(None);
+            for seg_id in segments_to_delete.iter().rev() {
+                if let Some(seg) = segments.get(seg_id) {
+                    let records = seg.lock().read_all();
+                    match records {
+                        Ok(records) => {
+                            if let Some((off, _)) = records.last() {
+                                found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
+                                seg_id,
+                                e
+                            );
+                            found = Err(());
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        match marker {
+            Ok(Some(value)) => {
+                let mut current = self.compacted_through.lock();
+                if current.is_none_or(|c| c < value) {
+                    crate::marker::store(&self.config.dir, value)?;
+                    *current = Some(value);
+                }
+            }
+            Ok(None) => {}
+            Err(()) => {
+                let mut current = self.compacted_through.lock();
+                crate::marker::clear(&self.config.dir)?;
+                *current = None;
+            }
         }
 
         let mut deleted = 0;
@@ -1057,6 +1125,175 @@ mod tests {
             other => panic!("expected SequenceTooOld, got {:?}", other),
         }
         assert!(wal.check_replication_start(0, earliest - 1).is_ok());
+    }
+
+    fn append_until_segments(wal: &Wal, n: usize) {
+        let mut i = 0;
+        while wal.segment_ids().len() < n {
+            wal.append(&small_entry(i)).unwrap();
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn unreadable_segment_clears_marker_and_compaction_proceeds() {
+        let dir = TempDir::new().unwrap();
+        let (last, seg_path) = {
+            let wal = Wal::open(tracking_config(dir.path())).unwrap();
+            let (last, _) = compact_tracking_last(&wal);
+            assert_eq!(wal.compacted_through(), Some(last));
+            // Add another segment, then damage the newest sealed one (the
+            // highest segment compaction will delete).
+            append_until_segments(&wal, 3);
+            let ids = wal.segment_ids();
+            let sealed = ids[ids.len() - 2];
+            let seg2 = dir.path().join(crate::segment::segment_filename(sealed));
+            let mut bytes = std::fs::read(&seg2).unwrap();
+            for b in bytes.iter_mut().take(40) {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&seg2, &bytes).unwrap();
+            let latest = wal.latest_offset().unwrap();
+            assert!(wal.compact_before(latest).is_ok());
+            assert_eq!(wal.compacted_through(), None);
+            assert_eq!(wal.segment_ids(), vec![*ids.last().unwrap()]);
+            assert!(wal.check_replication_start(last, 0).is_err());
+            (last, seg2)
+        };
+        assert!(!seg_path.exists());
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        assert_eq!(wal.compacted_through(), None);
+        match wal.check_replication_start(last, 0) {
+            Err(WalError::OffsetTooOld { .. }) => {}
+            other => panic!("expected OffsetTooOld, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn concurrent_compactions_never_leave_marker_below_deleted() {
+        for _ in 0..10 {
+            let dir = TempDir::new().unwrap();
+            let wal = Arc::new(Wal::open(tracking_config(dir.path())).unwrap());
+            append_until_segments(&wal, 6);
+            let ids = wal.segment_ids();
+            // Make the highest sealed segment unreadable: compacting past it
+            // must clear the marker, whatever a concurrent lower compaction does.
+            let high = ids[ids.len() - 2];
+            let path = dir.path().join(crate::segment::segment_filename(high));
+            let mut bytes = std::fs::read(&path).unwrap();
+            for b in bytes.iter_mut().take(40) {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            let latest = wal.latest_offset().unwrap();
+            let low = WalOffset::new(ids[3], 0);
+            let a = {
+                let wal = wal.clone();
+                std::thread::spawn(move || wal.compact_before(latest).unwrap())
+            };
+            let b = {
+                let wal = wal.clone();
+                std::thread::spawn(move || wal.compact_before(low).unwrap())
+            };
+            a.join().unwrap();
+            b.join().unwrap();
+            assert_eq!(wal.segment_ids(), vec![*ids.last().unwrap()]);
+            assert_eq!(wal.compacted_through(), None);
+        }
+    }
+
+    #[test]
+    fn marker_never_moves_backwards() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        compact_tracking_last(&wal);
+        let m = wal.compacted_through().unwrap();
+        // Compacting again to an earlier offset must not lower it.
+        assert_eq!(wal.compact_before(WalOffset::new(1, 0)).unwrap(), 0);
+        assert_eq!(wal.compacted_through(), Some(m));
+    }
+
+    #[test]
+    fn marker_comes_from_highest_deleted_segment() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        append_until_segments(&wal, 3);
+        let ids = wal.segment_ids();
+        let recs = wal.read_from(WalOffset::new(ids[1], 0), None).unwrap();
+        let in_seg2: Vec<_> = recs
+            .iter()
+            .filter(|(_, o, _)| o.segment_id() == ids[1])
+            .collect();
+        let expected = in_seg2.last().unwrap().1.as_u64();
+        let latest = wal.latest_offset().unwrap();
+        assert_eq!(wal.compact_before(latest).unwrap(), 2);
+        assert_eq!(wal.compacted_through(), Some(expected));
+    }
+
+    fn tracking_config(dir: &Path) -> WalConfig {
+        WalConfig::new(dir)
+            .with_segment_size(1024)
+            .with_fsync_policy(FsyncPolicy::EveryWrite)
+    }
+
+    /// Appends until 2 segments exist, then compacts segment 1. Returns
+    /// (offset of the last record in segment 1, offset of the record before it).
+    fn compact_tracking_last(wal: &Wal) -> (u64, u64) {
+        let mut prev = None;
+        let mut last_in_first = None;
+        let mut i = 0;
+        while wal.segment_ids().len() < 2 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            i += 1;
+            if off.segment_id() == 1 {
+                prev = last_in_first;
+                last_in_first = Some(off.as_u64());
+            }
+        }
+        let latest = wal.latest_offset().unwrap();
+        assert_eq!(wal.compact_before(latest).unwrap(), 1);
+        (last_in_first.unwrap(), prev.unwrap())
+    }
+
+    #[test]
+    fn compacted_through_set_to_last_deleted_record() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        assert_eq!(wal.compacted_through(), None);
+        let (last, _) = compact_tracking_last(&wal);
+        assert_eq!(wal.compacted_through(), Some(last));
+    }
+
+    #[test]
+    fn compacted_through_survives_reopen() {
+        let dir = TempDir::new().unwrap();
+        let last = {
+            let wal = Wal::open(tracking_config(dir.path())).unwrap();
+            compact_tracking_last(&wal).0
+        };
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        assert_eq!(wal.compacted_through(), Some(last));
+    }
+
+    #[test]
+    fn cursor_on_last_compacted_record_is_accepted() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        let (last, prev) = compact_tracking_last(&wal);
+        assert!(wal.check_replication_start(last, 0).is_ok());
+        match wal.check_replication_start(prev, 0) {
+            Err(WalError::OffsetTooOld { requested, .. }) => assert_eq!(requested, prev),
+            other => panic!("expected OffsetTooOld, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn corrupt_marker_is_ignored() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("compaction_marker.json"), b"{garb").unwrap();
+        let wal = Wal::open(tracking_config(dir.path())).unwrap();
+        assert_eq!(wal.compacted_through(), None);
     }
 
     #[test]

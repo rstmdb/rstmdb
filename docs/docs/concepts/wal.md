@@ -193,9 +193,19 @@ Compaction removes old WAL segments that are no longer needed for recovery.
 
 ### How Compaction Works
 
-1. **Create snapshot** - Capture current state of all instances
-2. **Mark safe offset** - Record the WAL offset at snapshot time
-3. **Delete old segments** - Remove segments entirely before the safe offset
+1. **Persist state** - Write machine definitions and a snapshot of every instance whose state changed since its last snapshot (deleted instances are kept as tombstones)
+2. **Compute the boundary** - Start from the WAL head and lower it to the oldest entry that recovery or a connected replica still needs (see below)
+3. **Delete old segments** - Remove segments entirely before the boundary
+
+The boundary is lowered to:
+
+- the snapshot offset of any instance whose snapshot is older than its state (recovery replays its entries after the snapshot),
+- the last `FLUSH_ALL` marker while snapshot files from before it still exist,
+- on a primary, the position of the slowest **connected** replica, or of one disconnected less than `replication.disconnect_retention_secs` ago (see [Compaction and replicas](../operations/replication#compaction-and-replicas)).
+
+An instance whose snapshot is current does not hold the boundary back, so idle instances and tombstones do not keep old segments on disk.
+
+Compaction writes `wal/compaction_marker.json`, which records the last entry of the newest deleted segment. A replica whose position is exactly that entry needs nothing that was deleted, so the primary still accepts it. Leave the file in place, like `wal/replication_cursor.json` on replicas.
 
 ```
 Before compaction:

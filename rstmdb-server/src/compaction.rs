@@ -23,25 +23,53 @@ pub enum SnapshotMode {
 pub struct SnapshotPass {
     pub snapshots_created: usize,
     pub segments_deleted: usize,
+    /// Offset segments were compacted before (`None`: empty WAL).
+    pub boundary: Option<u64>,
+    /// The boundary the pass would have used without the replica floor, when
+    /// the floor lowered it.
+    pub held_back_by_replica_from: Option<u64>,
 }
 
-/// Persists durable state, then deletes WAL segments it fully covers.
+/// Lowest WAL offset any connected replica still needs, with the id of the
+/// replica holding it; `None` when no replica is connected. See
+/// `ReplicationManager::compaction_floor_source`.
+pub type ReplicaFloorSource = Arc<dyn Fn() -> Option<(String, u64)> + Send + Sync>;
+
+/// Persists durable state, then deletes WAL segments recovery no longer needs.
 ///
 /// Order matters for crash safety:
-/// 1. all machine definitions are written to the snapshot store,
-/// 2. instances are snapshotted — soft-deleted ones as tombstones, each with
+/// 1. the WAL head is taken once in-flight writes have reached memory,
+/// 2. all machine definitions are written to the snapshot store,
+/// 3. instances are snapshotted — soft-deleted ones as tombstones, each with
 ///    its idempotency cache,
-/// 3. only if every write succeeded, segments entirely before both the minimum
-///    snapshot offset and the WAL head at the start of the pass are deleted.
+/// 4. only if every write succeeded, segments entirely before the boundary
+///    are deleted.
 ///
-/// Any failure aborts the pass before step 3, so nothing that recovery needs
+/// The boundary starts at the head from step 1 (entries after it may be in no
+/// snapshot) and is lowered to:
+/// - the snapshot offset of every instance whose snapshot is older than its
+///   in-memory state (a `MissingOnly` pass leaves those), since recovery
+///   replays its entries after that offset;
+/// - the offset of every store snapshot whose id the scan did not visit,
+///   for the same reason;
+/// - the last FLUSH_ALL marker while the store still holds a snapshot or
+///   machines.json at or before it, since only the marker tells recovery to
+///   ignore them;
+/// - `replica_floor()`, evaluated right before deleting, so segments a
+///   replica still has to read are kept.
+///
+/// An instance whose snapshot is current does not hold the boundary back, so
+/// idle instances and tombstones no longer pin the WAL.
+///
+/// Any failure aborts the pass before step 4, so nothing that recovery needs
 /// is ever removed from the WAL.
 pub fn snapshot_and_compact(
     engine: &StateMachineEngine,
     store: &SnapshotStore,
     mode: SnapshotMode,
+    replica_floor: impl Fn() -> Option<u64>,
 ) -> Result<SnapshotPass, StorageError> {
-    snapshot_and_compact_with(engine, store, mode, || {})
+    snapshot_and_compact_with(engine, store, mode, replica_floor, || {})
 }
 
 /// [`snapshot_and_compact`] with a hook run after machines are persisted and
@@ -50,6 +78,7 @@ fn snapshot_and_compact_with(
     engine: &StateMachineEngine,
     store: &SnapshotStore,
     mode: SnapshotMode,
+    replica_floor: impl Fn() -> Option<u64>,
     after_machines: impl FnOnce(),
 ) -> Result<SnapshotPass, StorageError> {
     // Fail closed before touching the snapshot store or WAL segments.
@@ -57,37 +86,118 @@ fn snapshot_and_compact_with(
 
     let mut pass = SnapshotPass::default();
 
-    // WAL head before anything is persisted. Entries appended during the pass
-    // (a PUT_MACHINE after machines.json is written, a CREATE_INSTANCE the
-    // instance scan already passed) are in no snapshot, so they must survive
-    // even if every snapshot taken below lands in a later segment.
-    let head = engine.wal().latest_offset().map(|o| o.as_u64());
+    // WAL head before anything is persisted, once every write already in the
+    // WAL is also in memory (so step 2 and 3 see it). Entries appended during
+    // the pass (a PUT_MACHINE after machines.json is written, a
+    // CREATE_INSTANCE the instance scan already passed) are in no snapshot, so
+    // they must survive even if every snapshot taken below is later.
+    let head = engine.quiesced_wal_head();
 
     store.save_machines(&engine.machine_records()?, head.unwrap_or(0))?;
     after_machines();
 
+    // No WAL head means an empty WAL: nothing to compact.
+    let mut boundary = head;
+    let mut lower = |offset: u64| boundary = boundary.map(|b| b.min(offset));
+
+    let mut visited = std::collections::HashSet::new();
     for (instance, idempotency) in engine.instances_for_snapshot() {
-        let needs_snapshot = match (store.get_snapshot_meta(&instance.id), mode) {
-            (None, _) => true,
-            (Some(meta), SnapshotMode::Changed) => instance.last_wal_offset > meta.wal_offset,
-            (Some(_), SnapshotMode::MissingOnly) => false,
+        visited.insert(instance.id.clone());
+        // Offset covered by the snapshot this instance has after this pass.
+        let covered = match (store.get_snapshot_meta(&instance.id), mode) {
+            (Some(meta), SnapshotMode::Changed) if instance.last_wal_offset <= meta.wal_offset => {
+                meta.wal_offset
+            }
+            (Some(meta), SnapshotMode::MissingOnly) => meta.wal_offset,
+            _ => {
+                let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
+                let snapshot = InstanceSnapshot::from_instance(&instance, snapshot_id)
+                    .with_idempotency(idempotency);
+                store.create_snapshot(&snapshot)?;
+                pass.snapshots_created += 1;
+                snapshot.wal_offset
+            }
         };
-        if needs_snapshot {
-            let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
-            let snapshot = InstanceSnapshot::from_instance(&instance, snapshot_id)
-                .with_idempotency(idempotency);
-            store.create_snapshot(&snapshot)?;
-            pass.snapshots_created += 1;
+        // Recovery replays this instance's entries after `covered`; if the
+        // snapshot trails memory, those entries are its only durable record.
+        if covered < instance.last_wal_offset {
+            lower(covered);
         }
     }
 
-    if let Some(min_offset) = store.min_wal_offset() {
-        let before = head.map_or(min_offset, |h| h.min(min_offset));
+    // A store snapshot the scan did not visit (its id left memory, or the
+    // scan raced a write that swapped the map entry) is what recovery loads
+    // for that id, replaying the entries after it; keep them.
+    for meta in store.list_snapshots() {
+        if !visited.contains(&meta.instance_id) {
+            lower(meta.wal_offset);
+        }
+    }
+
+    if let Some(flush) = engine.last_flush_offset() {
+        // `<= Some(flush)` would be wrong: None (no file) orders before Some.
+        let stale_files = store.min_wal_offset().is_some_and(|m| m <= flush)
+            || store.machines_wal_offset().is_some_and(|m| m <= flush);
+        if stale_files {
+            lower(flush);
+        }
+    }
+
+    if let Some(floor) = replica_floor() {
+        if let Some(b) = boundary.filter(|b| floor < *b) {
+            pass.held_back_by_replica_from = Some(b);
+            boundary = Some(floor);
+        }
+    }
+
+    pass.boundary = boundary;
+    if let Some(before) = boundary {
         pass.segments_deleted = engine
             .wal()
             .compact_before(rstmdb_wal::WalOffset::from_u64(before))?;
     }
 
+    Ok(pass)
+}
+
+/// [`snapshot_and_compact`] bounded by the connected replicas `replicas`
+/// reports (none if `None`). Warns, naming the replica, when that kept WAL
+/// segments the pass would otherwise have deleted.
+pub fn snapshot_and_compact_for_replicas(
+    engine: &StateMachineEngine,
+    store: &SnapshotStore,
+    mode: SnapshotMode,
+    replicas: Option<&ReplicaFloorSource>,
+) -> Result<SnapshotPass, StorageError> {
+    let holder = std::cell::Cell::new(None);
+    let pass = snapshot_and_compact(engine, store, mode, || {
+        let (replica_id, floor) = replicas.and_then(|source| source())?;
+        holder.set(Some(replica_id));
+        Some(floor)
+    })?;
+    let (Some(boundary), Some(replica_id)) = (pass.held_back_by_replica_from, holder.take()) else {
+        return Ok(pass);
+    };
+    // The boundary was lowered to the floor; a floor in the same segment as
+    // the boundary it replaced kept nothing extra.
+    let floor = pass.boundary.unwrap_or_default();
+    let segment = |o: u64| rstmdb_wal::WalOffset::from_u64(o).segment_id();
+    if segment(floor) < segment(boundary) {
+        tracing::warn!(
+            "Compaction kept WAL segments from offset {} for replica {}, the slowest \
+             connected replica; without it the boundary would be {}",
+            floor,
+            replica_id,
+            boundary
+        );
+    } else {
+        tracing::debug!(
+            "Replica {} lowered the compaction boundary from {} to {} within one segment",
+            replica_id,
+            boundary,
+            floor
+        );
+    }
     Ok(pass)
 }
 
@@ -101,6 +211,7 @@ pub struct CompactionManager {
     shutdown: AtomicBool,
     notify: Notify,
     compaction_gate: std::sync::OnceLock<Arc<parking_lot::Mutex<()>>>,
+    replica_floor: std::sync::OnceLock<ReplicaFloorSource>,
 }
 
 impl CompactionManager {
@@ -119,7 +230,14 @@ impl CompactionManager {
             shutdown: AtomicBool::new(false),
             notify: Notify::new(),
             compaction_gate: std::sync::OnceLock::new(),
+            replica_floor: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keeps WAL segments connected replicas still need: every pass stops
+    /// at the offset `floor` reports (primary only). Set once.
+    pub fn set_replica_floor(&self, floor: ReplicaFloorSource) {
+        let _ = self.replica_floor.set(floor);
     }
 
     /// Shares a mutex with hot-backup staging so the two never overlap:
@@ -182,7 +300,12 @@ impl CompactionManager {
 
         let mut result = CompactionResult::default();
 
-        match snapshot_and_compact(&self.engine, &self.snapshot_store, SnapshotMode::Changed) {
+        match snapshot_and_compact_for_replicas(
+            &self.engine,
+            &self.snapshot_store,
+            SnapshotMode::Changed,
+            self.replica_floor.get(),
+        ) {
             Ok(pass) => {
                 result.snapshots_created = pass.snapshots_created;
                 result.segments_deleted = pass.segments_deleted;
@@ -361,7 +484,8 @@ mod tests {
                 .apply_event("keep", "TOUCH", json!({}), None, None, None, None)
                 .unwrap();
 
-            let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed).unwrap();
+            let pass =
+                snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
             assert!(
                 pass.segments_deleted > 0,
                 "test must actually delete segments"
@@ -419,7 +543,7 @@ mod tests {
             engine
                 .create_instance("gone", "old", 1, json!({}), None)
                 .unwrap();
-            snapshot_and_compact(&engine, &store, SnapshotMode::Changed).unwrap();
+            snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
 
             engine.flush_all().unwrap();
             store.clear().unwrap();
@@ -428,7 +552,7 @@ mod tests {
             engine
                 .create_instance("x", "new", 1, json!({"v": 1}), None)
                 .unwrap();
-            snapshot_and_compact(&engine, &store, SnapshotMode::Changed).unwrap();
+            snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
         }
 
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
@@ -458,7 +582,7 @@ mod tests {
             engine
                 .create_instance("gone", "old", 1, json!({}), None)
                 .unwrap();
-            snapshot_and_compact(&engine, &store, SnapshotMode::Changed).unwrap();
+            snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
             engine.flush_all().unwrap();
             // "Crash": store.clear() never runs.
         }
@@ -523,12 +647,18 @@ mod tests {
             // History before the pass, so there is something to compact.
             touch_many(&engine);
 
-            let pass = snapshot_and_compact_with(&engine, &store, SnapshotMode::Changed, || {
-                // Lands after machines.json was written...
-                engine.put_machine("late", 1, &definition).unwrap();
-                // ...and every snapshot taken next is several segments later.
-                touch_many(&engine);
-            })
+            let pass = snapshot_and_compact_with(
+                &engine,
+                &store,
+                SnapshotMode::Changed,
+                || None,
+                || {
+                    // Lands after machines.json was written...
+                    engine.put_machine("late", 1, &definition).unwrap();
+                    // ...and every snapshot taken next is several segments later.
+                    touch_many(&engine);
+                },
+            )
             .unwrap();
             assert!(
                 pass.segments_deleted > 0,
@@ -544,6 +674,451 @@ mod tests {
             engine.get_machine("late", 1).is_ok(),
             "machine registered during compaction was lost"
         );
+    }
+
+    // ---- Compaction boundary (#32) -----------------------------------------
+
+    /// Everything recovery must reproduce for one instance.
+    #[derive(Debug, PartialEq)]
+    struct InstanceView {
+        machine: String,
+        version: u32,
+        state: String,
+        ctx: serde_json::Value,
+        deleted: bool,
+        last_wal_offset: u64,
+        last_event_id: Option<String>,
+        create_idempotency_key: Option<String>,
+        create_request_hash: Option<String>,
+        idempotency: Vec<rstmdb_core::IdempotencyRecord>,
+    }
+
+    type EngineView = (
+        std::collections::BTreeMap<String, InstanceView>,
+        Vec<rstmdb_core::MachineRecord>,
+    );
+
+    fn engine_view(engine: &StateMachineEngine) -> EngineView {
+        let instances = engine
+            .instances_for_snapshot()
+            .into_iter()
+            .map(|(i, idempotency)| {
+                let deleted = i.is_deleted();
+                (
+                    i.id,
+                    InstanceView {
+                        machine: i.machine,
+                        version: i.version,
+                        state: i.state,
+                        ctx: i.ctx,
+                        deleted,
+                        last_wal_offset: i.last_wal_offset,
+                        last_event_id: i.last_event_id,
+                        create_idempotency_key: i.create_idempotency_key,
+                        create_request_hash: i.create_request_hash,
+                        idempotency,
+                    },
+                )
+            })
+            .collect();
+        (instances, engine.machine_records().unwrap())
+    }
+
+    fn reopen(dir: &std::path::Path) -> StateMachineEngine {
+        let store = SnapshotStore::open(dir.join("snapshots")).unwrap();
+        StateMachineEngine::new_with_recovery(small_wal(dir), store.load_recovery_state().unwrap())
+            .unwrap()
+    }
+
+    /// Drops `engine`, restarts from the same WAL dir + snapshot store, and
+    /// checks the recovered engine equals the one that was dropped.
+    fn assert_restart_equals(dir: &std::path::Path, engine: StateMachineEngine) {
+        let before = engine_view(&engine);
+        drop(engine);
+        let after = engine_view(&reopen(dir));
+        assert_eq!(before, after, "restart changed engine state");
+    }
+
+    fn boundary_machine() -> serde_json::Value {
+        serde_json::json!({
+            "states": ["a", "b"],
+            "initial": "a",
+            "transitions": [
+                {"from": "a", "event": "GO", "to": "b"},
+                {"from": ["a", "b"], "event": "TOUCH", "to": "a"}
+            ]
+        })
+    }
+
+    fn touch(engine: &StateMachineEngine, id: &str, n: usize, tag: &str) {
+        for i in 0..n {
+            // Every 100th event carries an idempotency key, so snapshots and
+            // replay both have idempotency records to restore.
+            let key = (i % 100 == 0).then(|| format!("{tag}-{i}"));
+            engine
+                .apply_event(
+                    id,
+                    "TOUCH",
+                    serde_json::json!({"i": i, "tag": tag}),
+                    None,
+                    None,
+                    None,
+                    key.as_deref(),
+                )
+                .unwrap();
+        }
+    }
+
+    fn segment_of(offset: u64) -> rstmdb_wal::SegmentId {
+        rstmdb_wal::WalOffset::from_u64(offset).segment_id()
+    }
+
+    fn first_segment(engine: &StateMachineEngine) -> rstmdb_wal::SegmentId {
+        engine.wal().segment_ids()[0]
+    }
+
+    fn wal_entries(engine: &StateMachineEngine) -> Vec<(u64, rstmdb_wal::WalEntry)> {
+        engine
+            .wal()
+            .read_from(rstmdb_wal::WalOffset::from_u64(0), None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, offset, entry)| (offset.as_u64(), entry))
+            .collect()
+    }
+
+    /// Regression (#32): an instance that never changes kept the oldest
+    /// snapshot offset, and that minimum pinned every WAL segment forever.
+    #[test]
+    fn idle_instance_no_longer_pins_wal() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("idle", "m", 1, json!({"idle": true}), Some("c-idle"))
+            .unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 2000, "busy");
+
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(
+            pass.segments_deleted > 0,
+            "idle instance still pins the WAL"
+        );
+        drop(store);
+        assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// Regression (#32): a soft-deleted instance's tombstone never advances,
+    /// so it pinned the WAL the same way an idle instance did.
+    #[test]
+    fn tombstone_no_longer_pins_wal() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("gone", "m", 1, json!({}), None)
+            .unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("gone", None).unwrap();
+        touch(&engine, "busy", 2000, "busy");
+
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(pass.segments_deleted > 0, "tombstone still pins the WAL");
+        drop(store);
+        assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// A MissingOnly pass leaves an instance's older snapshot in place; the
+    /// entries after it are its only record, so the boundary stops there.
+    #[test]
+    fn missing_only_pass_stops_at_stale_snapshot() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("a", "m", 1, json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        let a_snapshot = store.get_snapshot_meta("a").unwrap().wal_offset;
+
+        engine
+            .create_instance("b", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "b", 500, "b1");
+        let a_change = engine
+            .apply_event(
+                "a",
+                "GO",
+                json!({"moved": true}),
+                None,
+                None,
+                None,
+                Some("go"),
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "b", 500, "b2");
+
+        snapshot_and_compact(&engine, &store, SnapshotMode::MissingOnly, || None).unwrap();
+        assert_eq!(
+            store.get_snapshot_meta("a").unwrap().wal_offset,
+            a_snapshot,
+            "MissingOnly must not refresh a's snapshot"
+        );
+        assert!(
+            first_segment(&engine) <= segment_of(a_snapshot),
+            "boundary passed a's stale snapshot"
+        );
+        assert!(
+            wal_entries(&engine).iter().any(|(off, _)| *off == a_change),
+            "a's change after its snapshot was compacted away"
+        );
+        drop(store);
+        assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// Writes landing mid-pass (after machines.json, before the instance
+    /// scan) are in no snapshot yet; they must survive compaction.
+    #[test]
+    fn write_racing_pass_survives_compaction_and_restart() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 1000, "before");
+
+        let pass = snapshot_and_compact_with(
+            &engine,
+            &store,
+            SnapshotMode::Changed,
+            || None,
+            || {
+                engine.put_machine("late", 1, &boundary_machine()).unwrap();
+                engine
+                    .create_instance("late-i", "late", 1, json!({"late": true}), Some("c-late"))
+                    .unwrap();
+                touch(&engine, "busy", 500, "during");
+            },
+        )
+        .unwrap();
+        assert!(pass.segments_deleted > 0, "test must delete segments");
+
+        drop(store);
+        let before = engine_view(&engine);
+        drop(engine);
+        let engine = reopen(tmp.path());
+        assert!(
+            engine.get_machine("late", 1).is_ok(),
+            "mid-pass machine lost"
+        );
+        assert_eq!(
+            engine.get_instance("late-i").unwrap().ctx,
+            json!({"late": true}),
+            "mid-pass instance lost"
+        );
+        assert_eq!(before, engine_view(&engine));
+    }
+
+    /// While the store still holds files from before a FLUSH_ALL, the marker
+    /// is what tells recovery to ignore them, so its segment must survive.
+    #[test]
+    fn flush_marker_kept_while_stale_files_exist() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("old", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("gone", "old", 1, json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+
+        let flush = engine.flush_all().unwrap().wal_offset;
+        assert_eq!(engine.last_flush_offset(), Some(flush));
+        // No store.clear(): "gone"'s snapshot is now stale.
+
+        engine.put_machine("new", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("x", "new", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "x", 1000, "x");
+
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(
+            first_segment(&engine) <= segment_of(flush),
+            "FlushAll marker compacted while a stale snapshot exists"
+        );
+        assert!(wal_entries(&engine)
+            .iter()
+            .any(|(off, e)| *off == flush && matches!(e, rstmdb_wal::WalEntry::FlushAll { .. })));
+
+        // Once the stale files are gone, the marker is no longer needed.
+        store.clear().unwrap();
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(pass.segments_deleted > 0);
+        assert!(first_segment(&engine) > segment_of(flush));
+
+        drop(store);
+        let after_clear = engine_view(&engine);
+        assert!(!after_clear.0.contains_key("gone"));
+        assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// Regression: a snapshot whose instance the scan did not visit (e.g. a
+    /// recreate swapped the map entry mid-scan) still lowers the boundary to
+    /// its offset; recovery would load it and replay the entries after it.
+    #[test]
+    fn unvisited_store_snapshot_limits_boundary() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 300, "early");
+        let ghost_offset = engine
+            .apply_event(
+                "busy",
+                "TOUCH",
+                json!({"ghost": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "busy", 700, "late");
+        assert!(segment_of(ghost_offset) > first_segment(&engine));
+
+        // A snapshot for an id that is not in engine memory.
+        let ghost = rstmdb_core::Instance::new("ghost", "m", 1, "a", json!({}), ghost_offset);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&ghost, "snap-ghost"))
+            .unwrap();
+
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(pass.segments_deleted > 0, "segments before the ghost go");
+        assert_eq!(
+            first_segment(&engine),
+            segment_of(ghost_offset),
+            "boundary passed a snapshot the scan did not visit"
+        );
+    }
+
+    /// A replica floor keeps the segment a replica still has to read.
+    #[test]
+    fn replica_floor_limits_boundary() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 300, "early");
+        let floor = engine
+            .apply_event(
+                "busy",
+                "TOUCH",
+                json!({"floor": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "busy", 700, "late");
+        assert!(segment_of(floor) > first_segment(&engine));
+
+        let pass =
+            snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || Some(floor)).unwrap();
+        assert!(pass.segments_deleted > 0, "segments before the floor go");
+        assert_eq!(first_segment(&engine), segment_of(floor));
+        assert!(wal_entries(&engine).iter().any(|(off, _)| *off == floor));
+
+        drop(store);
+        assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// The automatic pass reads the floor set with `set_replica_floor` and
+    /// reports when it held the boundary back.
+    #[test]
+    fn manager_pass_uses_replica_floor() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Arc::new(StateMachineEngine::new(small_wal(tmp.path())).unwrap());
+        let store = Arc::new(SnapshotStore::open(tmp.path().join("snapshots")).unwrap());
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 300, "early");
+        let floor = engine
+            .apply_event(
+                "busy",
+                "TOUCH",
+                json!({"floor": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "busy", 700, "late");
+        assert!(segment_of(floor) > first_segment(&engine));
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let mgr =
+            CompactionManager::new(engine.clone(), store.clone(), CompactionConfig::default());
+        let counter = reads.clone();
+        mgr.set_replica_floor(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(("replica-1".to_string(), floor))
+        }));
+        mgr.run_once_for_test();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(first_segment(&engine), segment_of(floor));
+
+        // The same pass reports the boundary it would otherwise have used.
+        let source: ReplicaFloorSource = Arc::new(move || Some(("replica-1".to_string(), floor)));
+        let pass = snapshot_and_compact_for_replicas(
+            &engine,
+            &store,
+            SnapshotMode::Changed,
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(pass.boundary, Some(floor));
+        assert!(pass.held_back_by_replica_from.unwrap() > floor);
     }
 
     #[test]
@@ -618,7 +1193,8 @@ mod tests {
         let seg_name = rstmdb_wal::segment::segment_filename(engine.wal().segment_ids()[0]);
         std::fs::remove_file(wal_dir.join(&seg_name)).unwrap();
 
-        let err = snapshot_and_compact(&engine, &store, SnapshotMode::Changed).unwrap_err();
+        let err =
+            snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap_err();
         assert!(matches!(
             err,
             StorageError::Wal(WalError::SegmentDetached { .. })

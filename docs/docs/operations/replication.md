@@ -142,6 +142,7 @@ replication:
 | `tls_enabled`                | replica    | false      | Connect to primary over TLS                                          |
 | `tls_ca_path`                | replica    | —          | Custom CA for verifying the primary's cert                           |
 | `tls_insecure`               | replica    | false      | Skip TLS verification (development only)                             |
+| `disconnect_retention_secs`  | primary    | 300        | How long a disconnected replica's position still holds back compaction (0 = release at once) |
 
 ### Environment Variables
 
@@ -163,6 +164,7 @@ replication:
 | `RSTMDB_REPL_TLS_ENABLED`             | `replication.tls_enabled`               |
 | `RSTMDB_REPL_TLS_CA`                  | `replication.tls_ca_path`               |
 | `RSTMDB_REPL_TLS_INSECURE`            | `replication.tls_insecure`              |
+| `RSTMDB_REPL_DISCONNECT_RETENTION_SECS` | `replication.disconnect_retention_secs` |
 
 ## Async vs Sync Mode
 
@@ -275,6 +277,16 @@ Catching up a replica from an empty WAL involves sending the entire primary WAL 
 Once the primary has compacted its WAL, seeding from a backup is the only way to add a replica: a replica with an empty data directory asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`.
 :::
 
+## Compaction and replicas
+
+The primary tracks the WAL position each connected replica has acknowledged, including replicas still catching up. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging keeps its place.
+
+A replica that connects without a cursor (offset 0) and has not acknowledged anything yet holds the floor at 0: nothing is compacted while it stays connected. The floor moves once the replica acknowledges entries.
+
+When a replica disconnects, the primary keeps its last acknowledged position for `disconnect_retention_secs` (default 300, that is 5 minutes), so a network blip or a restart does not cost it its segments. While that window runs, the compaction warning names the replica with a `(disconnected, expires in Ns)` suffix. A reconnecting replica is tracked as a new connection; the old position simply expires. After the window, the primary no longer holds segments for the replica until it reconnects. If a compaction pass runs then and deletes the replica's position, the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section), and must be restored from a backup. Set `disconnect_retention_secs: 0` to release a replica's position as soon as its connection ends. One exception: a replica that was fully caught up, whose position is exactly the last entry compaction deleted, is still accepted, because `wal/compaction_marker.json` on the primary records that entry.
+
+Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments once `disconnect_retention_secs` has passed.
+
 ## Replica fell behind compacted history
 
 The primary compacts its WAL, so a replica that was disconnected for long enough may ask for history that no longer exists. The primary then refuses the connection with the code `OFFSET_TOO_OLD`. This only happens to a replica that was disconnected while the primary compacted, or to a brand-new replica that connects after compaction has removed the start of the log.
@@ -297,9 +309,11 @@ To recover:
 2. Restore a recent primary backup (snapshots + WAL) into the replica's `storage.data_dir`. Emptying the directory does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
 3. Start the replica.
 
-Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. A replica that shut down fully caught up can resume even after the primary compacted away the segment holding its last entry; `wal/compaction_marker.json` on the primary records that entry. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
 
 If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
+
+The primary applies the same check to a replica with no cursor file: if the replica's last sequence is greater than the primary's last sequence, the primary refuses it with `CURSOR_AHEAD_OF_PRIMARY`, because streaming only entries newer than the replica's sequence would silently drop the primary's new writes. If the primary lost data (for example a crash that lost an unsynced WAL tail), restore the replica from a primary backup rather than deleting anything. Deleting the cursor file is only for a deliberate failover to a different primary.
 
 When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
@@ -315,6 +329,7 @@ When upgrading, upgrade the primary before the replicas. An older primary does n
 | `rstmdb_replication_sync_timeouts_total`                           | Counter  | primary    |
 | `rstmdb_replication_replica_lag_entries{replica_id}`               | GaugeVec | primary    |
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}`       | GaugeVec | primary    |
+| `rstmdb_replication_compaction_floor_offset`                       | Gauge    | primary    |
 | `rstmdb_replication_lag_entries`                                   | Gauge    | replica    |
 | `rstmdb_replication_lag_seconds`                                   | Gauge    | replica    |
 | `rstmdb_replication_halted`                                        | Gauge    | replica    |

@@ -10,6 +10,7 @@
 
 pub mod entry;
 pub mod error;
+mod marker;
 pub mod recovery;
 pub mod segment;
 pub mod wal;

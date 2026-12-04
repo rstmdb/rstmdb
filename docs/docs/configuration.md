@@ -123,6 +123,9 @@ replication:
   reconnect_max_delay_secs: 60
   lag_check_interval_secs: 10
 
+  # Primary: keep a disconnected replica's position from compaction (seconds)
+  disconnect_retention_secs: 300
+
   # TLS (replica → primary)
   tls_enabled: false
   # tls_ca_path: "/etc/rstmdb/ca.pem"
@@ -232,6 +235,7 @@ See [Replication](./operations/replication) for how the pieces fit together.
 | `RSTMDB_REPL_TLS_ENABLED` | `replication.tls_enabled` | `false` |
 | `RSTMDB_REPL_TLS_CA` | `replication.tls_ca_path` | None |
 | `RSTMDB_REPL_TLS_INSECURE` | `replication.tls_insecure` | `false` |
+| `RSTMDB_REPL_DISCONNECT_RETENTION_SECS` | `replication.disconnect_retention_secs` | `300` |
 
 ### Metrics
 

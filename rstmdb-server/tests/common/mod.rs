@@ -72,6 +72,10 @@ pub struct PrimaryOpts {
     /// WAL segment size in bytes for the primary. Small values let tests force
     /// multiple segments so compaction has something to delete.
     pub segment_size: u64,
+    /// `replication.disconnect_retention_secs`: how long a disconnected
+    /// replica keeps holding the compaction floor. Defaults to the production
+    /// default; 0 releases it as soon as the connection ends.
+    pub disconnect_retention_secs: u64,
 }
 
 impl Default for PrimaryOpts {
@@ -88,6 +92,7 @@ impl Default for PrimaryOpts {
             client_auth_required: false,
             client_auth_token_hashes: Vec::new(),
             segment_size: 4 * 1024 * 1024,
+            disconnect_retention_secs: ReplicationConfig::default().disconnect_retention_secs,
         }
     }
 }
@@ -150,12 +155,17 @@ impl Cluster {
     /// Fast defaults: poll interval 5ms, heartbeat 1s, reconnect 100ms–1s.
     /// No auth. Plain TCP. Each node has its own temp WAL dir.
     pub async fn spawn(num_replicas: usize) -> Self {
+        Self::spawn_with(num_replicas, PrimaryOpts::default()).await
+    }
+
+    /// Like [`Cluster::spawn`] with custom primary options.
+    pub async fn spawn_with(num_replicas: usize, opts: PrimaryOpts) -> Self {
         // Pick a free port by binding 0 then releasing
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let primary = Self::spawn_primary_on(addr).await;
+        let primary = Self::spawn_primary_with(addr, opts).await;
         let mut replicas = Vec::with_capacity(num_replicas);
         for _ in 0..num_replicas {
             replicas.push(Self::spawn_replica_for(addr).await);
@@ -167,10 +177,6 @@ impl Cluster {
             .wait_for_replica_count(num_replicas, Duration::from_secs(5))
             .await;
         cluster
-    }
-
-    async fn spawn_primary_on(addr: SocketAddr) -> PrimaryNode {
-        Self::spawn_primary_with(addr, PrimaryOpts::default()).await
     }
 
     /// Spawns a primary with custom options. Useful for tests that exercise
@@ -193,6 +199,7 @@ impl Cluster {
             lag_check_interval_secs: opts.lag_check_interval_secs,
             auth_token: opts.auth_token.clone(),
             auth_token_hashes: opts.auth_token_hashes.clone(),
+            disconnect_retention_secs: opts.disconnect_retention_secs,
             ..Default::default()
         };
 

@@ -157,6 +157,9 @@ impl SnapshotStore {
 
     /// Creates a snapshot for an instance and persists it to disk.
     ///
+    /// An existing snapshot of the instance at a higher WAL offset is kept:
+    /// the call returns its metadata and writes nothing.
+    ///
     /// # Examples
     ///
     /// ```
@@ -184,6 +187,23 @@ impl SnapshotStore {
         let checksum = format!("{:08x}", crc32c::crc32c(&data));
 
         let _guard = self.write_lock.lock();
+
+        // Never go backwards: a snapshot taken earlier but finishing later
+        // (a manual SNAPSHOT_INSTANCE racing a compaction pass) would replace
+        // state that compaction may already have dropped from the WAL.
+        if let Some(existing) = self.index.read().get(&snapshot.instance_id) {
+            if existing.wal_offset > snapshot.wal_offset {
+                tracing::debug!(
+                    "Kept snapshot {} for instance {} at WAL offset {}; refused older {} at {}",
+                    existing.snapshot_id,
+                    snapshot.instance_id,
+                    existing.wal_offset,
+                    snapshot.snapshot_id,
+                    snapshot.wal_offset
+                );
+                return Ok(existing.clone());
+            }
+        }
 
         // Write snapshot file
         let snapshot_path = self.snapshot_path(&snapshot.snapshot_id);
@@ -405,6 +425,23 @@ impl SnapshotStore {
             .unwrap_or_default())
     }
 
+    /// WAL head recorded in machines.json, or None if there is no file.
+    ///
+    /// A file that cannot be read reports offset 0 (the oldest possible),
+    /// so callers deciding whether it predates a FLUSH_ALL treat it as stale
+    /// rather than trusting it.
+    pub fn machines_wal_offset(&self) -> Option<u64> {
+        match self.read_machines_file() {
+            Ok(file) => file.map(|f| f.wal_offset),
+            Err(e) => {
+                tracing::warn!(
+                    "cannot read {MACHINES_FILE}, treating it as predating any FLUSH_ALL: {e}"
+                );
+                Some(0)
+            }
+        }
+    }
+
     fn read_machines_file(&self) -> Result<Option<MachinesFile>, StorageError> {
         let path = self.dir.join(MACHINES_FILE);
         if !path.exists() {
@@ -517,6 +554,40 @@ mod tests {
         }
         assert!(!dir.path().join("snap-1.snap").exists());
         assert!(dir.path().join("snap-2.snap").exists());
+    }
+
+    #[test]
+    fn test_older_snapshot_never_replaces_newer() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let newer = Instance::new("i-1", "order", 1, "paid", json!({}), 20);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-new"))
+            .unwrap();
+
+        // A snapshot taken earlier (lower offset) finishing later is refused
+        // without error; the newer one is kept on disk and in the index.
+        let older = Instance::new("i-1", "order", 1, "created", json!({}), 5);
+        let meta = store
+            .create_snapshot(&InstanceSnapshot::from_instance(&older, "snap-old"))
+            .unwrap();
+        assert_eq!(meta.snapshot_id, "snap-new");
+        assert_eq!(meta.wal_offset, 20);
+        assert_eq!(store.get_snapshot_meta("i-1").unwrap().wal_offset, 20);
+        assert!(dir.path().join("snap-new.snap").exists());
+        assert!(!dir.path().join("snap-old.snap").exists());
+
+        let reopened = SnapshotStore::open(dir.path()).unwrap();
+        let latest = reopened.get_latest_snapshot("i-1").unwrap().unwrap();
+        assert_eq!(latest.snapshot_id, "snap-new");
+        assert_eq!(latest.state, "paid");
+
+        // Equal or higher offsets still replace it.
+        let same = Instance::new("i-1", "order", 1, "shipped", json!({}), 20);
+        let meta = store
+            .create_snapshot(&InstanceSnapshot::from_instance(&same, "snap-same"))
+            .unwrap();
+        assert_eq!(meta.snapshot_id, "snap-same");
     }
 
     #[test]

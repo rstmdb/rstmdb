@@ -354,6 +354,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let compaction_gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
     compaction_manager.set_compaction_gate(compaction_gate.clone());
 
+    // Primary: never compact WAL segments a connected replica still needs.
+    if let Some(ref mgr) = _replication_manager {
+        compaction_manager.set_replica_floor(mgr.compaction_floor_source());
+    }
+
     // Clear any staging dir orphaned by a previous crash.
     rstmdb_server::BackupRegistry::clean_staging_dir(&config.storage.data_dir);
 

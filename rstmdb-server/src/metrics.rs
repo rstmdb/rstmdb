@@ -93,6 +93,9 @@ pub struct Metrics {
     pub replication_replica_lag_entries: GaugeVec,
     /// Per-replica last-acked sequence (primary only), labeled by replica_id.
     pub replication_replica_last_acked_sequence: GaugeVec,
+    /// Lowest WAL offset a connected replica still needs, as last read by a
+    /// compaction pass (primary only); 0 when no replica was connected.
+    pub replication_compaction_floor_offset: Gauge,
 }
 
 impl Metrics {
@@ -294,6 +297,13 @@ impl Metrics {
         )?;
         registry.register(Box::new(replication_replica_last_acked_sequence.clone()))?;
 
+        let replication_compaction_floor_offset = Gauge::with_opts(Opts::new(
+            "rstmdb_replication_compaction_floor_offset",
+            "Lowest WAL offset a connected replica still needs, as read by the last \
+             compaction pass (0 when no replica is connected)",
+        ))?;
+        registry.register(Box::new(replication_compaction_floor_offset.clone()))?;
+
         Ok(Self {
             registry,
             connections_total,
@@ -326,6 +336,7 @@ impl Metrics {
             replication_slow_replica_disconnects_total,
             replication_replica_lag_entries,
             replication_replica_last_acked_sequence,
+            replication_compaction_floor_offset,
         })
     }
 
