@@ -10,7 +10,7 @@ pub mod protocol;
 pub mod replica_client;
 
 pub use manager::ReplicationManager;
-pub use protocol::ReplicationMessage;
+pub use protocol::{ReplicationMessage, SYNC_CODE_OFFSET_TOO_OLD};
 pub use replica_client::ReplicaClient;
 
 /// Per-replica entry channel capacity.

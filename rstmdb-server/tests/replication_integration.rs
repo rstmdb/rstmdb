@@ -416,6 +416,7 @@ fn test_replication_message_framing_roundtrip() {
             ok: true,
             primary_sequence: 100,
             error: None,
+            code: None,
         },
         ReplicationMessage::ReplicateEntry {
             sequence: 1,
@@ -979,6 +980,7 @@ fn test_replication_message_error_response() {
         ok: false,
         primary_sequence: 0,
         error: Some("authentication failed".to_string()),
+        code: None,
     };
 
     let bytes = msg.to_bytes().unwrap();

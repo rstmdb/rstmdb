@@ -300,6 +300,7 @@ impl ReplicationManager {
                     ok: false,
                     primary_sequence: 0,
                     error: Some("authentication failed".to_string()),
+                    code: None,
                 };
                 let _ = Self::send_message(&mut stream, &resp).await;
                 return;
@@ -317,6 +318,7 @@ impl ReplicationManager {
             ok: true,
             primary_sequence,
             error: None,
+            code: None,
         };
         if Self::send_message(&mut stream, &resp).await.is_err() {
             return;

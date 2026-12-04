@@ -204,6 +204,7 @@ impl ReplicaClient {
                 ok,
                 primary_sequence,
                 error,
+                ..
             } => {
                 if !ok {
                     return Err(format!(
