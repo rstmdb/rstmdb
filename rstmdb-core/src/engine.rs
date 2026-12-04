@@ -325,11 +325,13 @@ impl StateMachineEngine {
         for record in machines {
             let key = (record.machine.clone(), record.version);
             if !self.definitions.contains_key(&key) {
+                let mode =
+                    guard_parse_mode_for(&record.machine, record.version, record.guard_syntax)?;
                 let def = MachineDefinition::from_json_with_mode(
                     &record.machine,
                     record.version,
                     &record.definition,
-                    GuardParseMode::from_guard_syntax(record.guard_syntax),
+                    mode,
                 )?;
                 self.definitions.insert(key, Arc::new(def));
             }
@@ -447,12 +449,9 @@ impl StateMachineEngine {
 
                 let key = (machine.clone(), version);
                 if !self.definitions.contains_key(&key) {
-                    match MachineDefinition::from_json_with_mode(
-                        &machine,
-                        version,
-                        &definition,
-                        GuardParseMode::from_guard_syntax(guard_syntax),
-                    ) {
+                    match guard_parse_mode_for(&machine, version, guard_syntax).and_then(|mode| {
+                        MachineDefinition::from_json_with_mode(&machine, version, &definition, mode)
+                    }) {
                         Ok(def) => {
                             self.definitions.insert(key, Arc::new(def));
                         }
@@ -1559,6 +1558,25 @@ struct PlannedInstance {
     create_request_hash: Option<String>,
 }
 
+/// Resolves a persisted `guard_syntax` value, rejecting versions this binary
+/// does not know (written by a newer server).
+fn guard_parse_mode_for(
+    machine: &str,
+    version: u32,
+    guard_syntax: u8,
+) -> Result<GuardParseMode, CoreError> {
+    GuardParseMode::from_guard_syntax(guard_syntax).ok_or_else(|| CoreError::InvalidDefinition {
+        reason: format!(
+            "machine '{}:{}' uses guard_syntax {}, which this server does not support \
+             (max {}); upgrade the server",
+            machine,
+            version,
+            guard_syntax,
+            rstmdb_wal::GUARD_SYNTAX_STRICT
+        ),
+    })
+}
+
 enum ValidatedPutMachine {
     AlreadyExists(String),
     Create(Arc<MachineDefinition>),
@@ -1570,7 +1588,11 @@ fn validate_put_machine(
     definition_json: &Value,
     existing: Option<&MachineDefinition>,
 ) -> Result<ValidatedPutMachine, CoreError> {
-    let definition = MachineDefinition::from_json(name, version, definition_json)?;
+    // A re-PUT of an already stored version is parsed with the rules it was
+    // stored under, so resending a pre-upgrade (legacy) definition unchanged
+    // still matches its checksum instead of failing the newer guard syntax.
+    let mode = existing.map_or(GuardParseMode::Strict, MachineDefinition::guard_parse_mode);
+    let definition = MachineDefinition::from_json_with_mode(name, version, definition_json, mode)?;
     if let Some(existing) = existing {
         if existing.checksum != definition.checksum {
             return Err(CoreError::MachineVersionExists {
@@ -5247,5 +5269,145 @@ mod tests {
                 .to_state,
             "done"
         );
+    }
+
+    fn legacy_backslash_definition() -> Value {
+        json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [{
+                "from": "open",
+                "event": "GO",
+                "to": "done",
+                "guard": r#"ctx.path == "C:\dir""#
+            }]
+        })
+    }
+
+    /// Opens an engine whose WAL holds a pre-upgrade `put_machine` entry
+    /// (no `guard_syntax` field) for `legacy_m:1`.
+    fn engine_with_legacy_machine(dir: &TempDir) -> StateMachineEngine {
+        let wal_config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite);
+        {
+            let wal = Wal::open(wal_config.clone()).unwrap();
+            let entry: WalEntry = serde_json::from_value(json!({
+                "type": "put_machine",
+                "machine": "legacy_m",
+                "version": 1,
+                "definition_hash": "legacy-hash",
+                "definition": legacy_backslash_definition()
+            }))
+            .unwrap();
+            wal.append(&entry).unwrap();
+        }
+        StateMachineEngine::new(wal_config).unwrap()
+    }
+
+    #[test]
+    fn test_reput_of_legacy_definition_after_upgrade_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let engine = engine_with_legacy_machine(&dir);
+        let stored = engine.get_machine("legacy_m", 1).unwrap();
+        assert_eq!(stored.guard_parse_mode(), GuardParseMode::Legacy);
+
+        let (checksum, created) = engine
+            .put_machine("legacy_m", 1, &legacy_backslash_definition())
+            .expect("re-PUT of the stored definition must stay idempotent");
+        assert!(!created);
+        assert_eq!(checksum, stored.checksum);
+
+        // The stored definition keeps its legacy meaning.
+        let still = engine.get_machine("legacy_m", 1).unwrap();
+        assert_eq!(still.guard_parse_mode(), GuardParseMode::Legacy);
+        engine
+            .create_instance("i-1", "legacy_m", 1, json!({ "path": r"C:\dir" }), None)
+            .unwrap();
+        let res = engine
+            .apply_event("i-1", "GO", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(res.to_state, "done");
+    }
+
+    #[test]
+    fn test_reput_of_legacy_definition_in_atomic_batch_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let engine = engine_with_legacy_machine(&dir);
+
+        let results = engine
+            .apply_batch_atomic(&[BatchOp::PutMachine {
+                machine: "legacy_m".to_string(),
+                version: 1,
+                definition: legacy_backslash_definition(),
+            }])
+            .expect("re-PUT inside an atomic batch must stay idempotent");
+        assert!(matches!(
+            results.as_slice(),
+            [BatchOpResult::PutMachine { created: false, .. }]
+        ));
+    }
+
+    #[test]
+    fn test_changed_definition_under_legacy_version_still_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let engine = engine_with_legacy_machine(&dir);
+
+        let mut changed = legacy_backslash_definition();
+        changed["transitions"][0]["guard"] = json!(r#"ctx.path == "C:\other""#);
+        let err = engine.put_machine("legacy_m", 1, &changed).unwrap_err();
+        assert!(
+            matches!(err, CoreError::MachineVersionExists { .. }),
+            "{err:?}"
+        );
+
+        // A new version is parsed with the current (strict) rules.
+        let err = engine.put_machine("legacy_m", 2, &changed).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidGuard { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_recovery_rejects_unknown_guard_syntax() {
+        let dir = TempDir::new().unwrap();
+        let record: MachineRecord = serde_json::from_value(json!({
+            "machine": "future_m",
+            "version": 1,
+            "definition": sample_definition(),
+            "guard_syntax": 2
+        }))
+        .unwrap();
+        let result = StateMachineEngine::new_with_recovery(
+            WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite),
+            RecoveryState {
+                machines: vec![record],
+                snapshots: Vec::new(),
+                machines_wal_offset: 0,
+            },
+        );
+        match result {
+            Err(CoreError::InvalidDefinition { reason }) => {
+                assert!(reason.contains("guard_syntax 2"), "{reason}");
+                assert!(reason.contains("future_m:1"), "{reason}");
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("unknown guard_syntax must not load"),
+        }
+    }
+
+    #[test]
+    fn test_replay_skips_unknown_guard_syntax() {
+        let dir = TempDir::new().unwrap();
+        let wal_config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite);
+        {
+            let wal = Wal::open(wal_config.clone()).unwrap();
+            wal.append(&WalEntry::PutMachine {
+                machine: "future_m".to_string(),
+                version: 1,
+                definition_hash: "h".to_string(),
+                definition: sample_definition(),
+                guard_syntax: 2,
+            })
+            .unwrap();
+        }
+        let engine = StateMachineEngine::new(wal_config).unwrap();
+        assert!(engine.get_machine("future_m", 1).is_err());
     }
 }
