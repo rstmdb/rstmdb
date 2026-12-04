@@ -69,6 +69,9 @@ pub struct PrimaryOpts {
     /// client commands.
     pub client_auth_required: bool,
     pub client_auth_token_hashes: Vec<String>,
+    /// WAL segment size in bytes for the primary. Small values let tests force
+    /// multiple segments so compaction has something to delete.
+    pub segment_size: u64,
 }
 
 impl Default for PrimaryOpts {
@@ -84,6 +87,7 @@ impl Default for PrimaryOpts {
             auth_token_hashes: Vec::new(),
             client_auth_required: false,
             client_auth_token_hashes: Vec::new(),
+            segment_size: 4 * 1024 * 1024,
         }
     }
 }
@@ -154,7 +158,7 @@ impl Cluster {
     pub async fn spawn_primary_with(addr: SocketAddr, opts: PrimaryOpts) -> PrimaryNode {
         let wal_dir = TempDir::new().unwrap();
         let wal_config = WalConfig::new(wal_dir.path())
-            .with_segment_size(4 * 1024 * 1024)
+            .with_segment_size(opts.segment_size)
             .with_fsync_policy(FsyncPolicy::Never);
         let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
         let metrics = Arc::new(Metrics::new().unwrap());
@@ -461,6 +465,8 @@ pub struct ReplicationProbe {
     pub sync_ok: Option<bool>,
     /// Error string from the sync response (populated on rejection).
     pub sync_error: Option<String>,
+    /// Machine-readable `code` from the sync response (e.g. `OFFSET_TOO_OLD`).
+    pub sync_code: Option<String>,
     /// WAL entries the primary streamed back during the collection window.
     pub entries: Vec<ReplicationMessage>,
 }
@@ -479,12 +485,24 @@ pub async fn probe_replication_stream(
     auth_token: Option<String>,
     collect_for: Duration,
 ) -> ReplicationProbe {
+    probe_replication_stream_from(addr, auth_token, 0, 0, collect_for).await
+}
+
+/// Like [`probe_replication_stream`] but announces an arbitrary resume position
+/// (`last_sequence`, `last_primary_offset`) in the handshake.
+pub async fn probe_replication_stream_from(
+    addr: SocketAddr,
+    auth_token: Option<String>,
+    last_sequence: u64,
+    last_primary_offset: u64,
+    collect_for: Duration,
+) -> ReplicationProbe {
     let mut stream = TcpStream::connect(addr).await.expect("connect to primary");
 
     let auth = ReplicationMessage::ReplicateAuth {
         auth_token,
-        last_sequence: 0,
-        last_primary_offset: 0,
+        last_sequence,
+        last_primary_offset,
     };
     stream
         .write_all(&Encoder::encode_raw(&auth.to_bytes().unwrap()))
@@ -496,6 +514,7 @@ pub async fn probe_replication_stream(
     let mut probe = ReplicationProbe {
         sync_ok: None,
         sync_error: None,
+        sync_code: None,
         entries: Vec::new(),
     };
 
@@ -514,9 +533,12 @@ pub async fn probe_replication_stream(
         decoder.extend(&buf[..n]);
         while let Ok(Some(payload)) = decoder.decode_raw() {
             match ReplicationMessage::from_bytes(&payload) {
-                Ok(ReplicationMessage::ReplicateSyncResponse { ok, error, .. }) => {
+                Ok(ReplicationMessage::ReplicateSyncResponse {
+                    ok, error, code, ..
+                }) => {
                     probe.sync_ok = Some(ok);
                     probe.sync_error = error;
+                    probe.sync_code = code;
                 }
                 Ok(other) => probe.entries.push(other),
                 Err(_) => {}

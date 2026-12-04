@@ -7,12 +7,12 @@
 use crate::auth::TokenValidator;
 use crate::config::{ReplicationConfig, ReplicationMode};
 use crate::metrics::Metrics;
-use crate::replication::protocol::ReplicationMessage;
+use crate::replication::protocol::{ReplicationMessage, SYNC_CODE_OFFSET_TOO_OLD};
 use crate::stream::MaybeTlsStream;
 use dashmap::DashMap;
 use rstmdb_core::StateMachineEngine;
 use rstmdb_protocol::{Decoder, Encoder};
-use rstmdb_wal::WalOffset;
+use rstmdb_wal::{WalError, WalOffset};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{split, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -313,6 +313,53 @@ impl ReplicationManager {
             self.next_replica_id.fetch_add(1, Ordering::Relaxed)
         );
 
+        // Refuse a start position whose history compaction already deleted.
+        // Streaming from the earliest remaining segment instead would leave the
+        // replica silently missing data (#28).
+        match self
+            .engine
+            .wal()
+            .check_replication_start(last_primary_offset, last_sequence)
+        {
+            Ok(()) => {}
+            Err(e @ (WalError::OffsetTooOld { .. } | WalError::SequenceTooOld { .. })) => {
+                let (requested, earliest) = match &e {
+                    WalError::OffsetTooOld {
+                        requested,
+                        earliest,
+                    }
+                    | WalError::SequenceTooOld {
+                        requested,
+                        earliest,
+                    } => (*requested, *earliest),
+                    _ => unreachable!(),
+                };
+                tracing::warn!(
+                    "Rejecting replica {}: requested={}, earliest={} ({})",
+                    replica_id,
+                    requested,
+                    earliest,
+                    e
+                );
+                let resp = ReplicationMessage::ReplicateSyncResponse {
+                    ok: false,
+                    primary_sequence,
+                    error: Some(e.to_string()),
+                    code: Some(SYNC_CODE_OFFSET_TOO_OLD.to_string()),
+                };
+                let _ = Self::send_message(&mut stream, &resp).await;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Replica {} start-position check failed, closing connection: {}",
+                    replica_id,
+                    e
+                );
+                return;
+            }
+        }
+
         // Send sync response
         let resp = ReplicationMessage::ReplicateSyncResponse {
             ok: true,
@@ -551,6 +598,12 @@ impl ReplicationManager {
     where
         W: AsyncWrite + Unpin,
     {
+        // Compaction can run between passes; re-validate so a deleted range is
+        // never silently skipped.
+        self.engine
+            .wal()
+            .check_replication_start(from_offset, last_sequence)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let entries = self
             .engine
             .wal()
@@ -751,4 +804,51 @@ fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstmdb_wal::{FsyncPolicy, WalConfig};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn catchup_read_rechecks_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_config = WalConfig::new(dir.path())
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::Never);
+        let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
+        engine
+            .put_machine(
+                "m",
+                1,
+                &json!({
+                    "states": ["a", "b"],
+                    "initial": "a",
+                    "transitions": [{"from": "a", "event": "GO", "to": "b"}]
+                }),
+            )
+            .unwrap();
+        let mut first = 0;
+        for i in 0..300 {
+            let (_, off) = engine
+                .create_instance(&format!("i-{i}"), "m", 1, json!({ "i": i }), None)
+                .unwrap();
+            if i == 0 {
+                first = off;
+            }
+        }
+        let wal = engine.wal();
+        let deleted = wal.compact_before(wal.latest_offset().unwrap()).unwrap();
+        assert!(deleted >= 1);
+
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let mgr =
+            ReplicationManager::new(ReplicationConfig::default(), engine.clone(), rx, None, None);
+        let mut out: Vec<u8> = Vec::new();
+        let res = mgr.send_catchup_pass(&mut out, 1, first).await;
+        assert!(res.is_err());
+        assert!(out.is_empty());
+    }
 }
