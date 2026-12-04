@@ -1274,6 +1274,13 @@ impl CommandHandler {
             .as_str()
             .ok_or_else(|| ServerError::InvalidRequest("missing instance_id".to_string()))?;
 
+        // Snapshot store writes stay out of compaction passes and hot-backup
+        // staging: a pass computes its boundary from the store, so a snapshot
+        // written mid-pass could leave the store behind what it then deletes.
+        // Taken before reading the instance so the snapshot is never older
+        // than one a pass already wrote (the store also refuses that).
+        let _held = self.compaction_gate.get().map(|g| g.lock());
+
         let instance = self.engine.get_instance(instance_id)?;
         let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
 
@@ -3056,6 +3063,96 @@ mod tests {
         .unwrap();
         assert_eq!(engine.instance_count(), 0);
         assert!(engine.get_machine("order", 1).is_err());
+    }
+
+    /// Engine with one instance, a snapshot store and a handler over both.
+    fn snapshot_fixture() -> (TempDir, Arc<SnapshotStore>, CommandHandler) {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StateMachineEngine::new(
+                WalConfig::new(dir.path().join("wal"))
+                    .with_segment_size(4096)
+                    .with_fsync_policy(FsyncPolicy::EveryWrite),
+            )
+            .unwrap(),
+        );
+        engine
+            .put_machine(
+                "order",
+                1,
+                &json!({"states": ["created"], "initial": "created", "transitions": []}),
+            )
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        let store = Arc::new(SnapshotStore::open(dir.path().join("snapshots")).unwrap());
+        let handler = CommandHandler::with_snapshot_store_and_auth(
+            engine,
+            store.clone(),
+            &AuthConfig::default(),
+        );
+        (dir, store, handler)
+    }
+
+    /// A manual snapshot built from older state than the store already holds
+    /// (it read the instance before a compaction pass wrote a newer snapshot)
+    /// must not replace it: that pass may have compacted the entries between.
+    #[test]
+    fn test_snapshot_instance_never_replaces_newer_snapshot() {
+        let (_dir, store, handler) = snapshot_fixture();
+        let mut newer = handler.engine.get_instance("i-1").unwrap();
+        newer.last_wal_offset += 1_000_000;
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-newer"))
+            .unwrap();
+
+        let mut session = test_session();
+        let response = handler.handle(
+            &mut session,
+            &Request::new("1", Operation::SnapshotInstance)
+                .with_params(json!({ "instance_id": "i-1" })),
+        );
+        let result = response.result.expect("snapshot must succeed");
+        assert_eq!(result["snapshot_id"], "snap-newer");
+        assert_eq!(result["wal_offset"], newer.last_wal_offset);
+        let meta = store.get_snapshot_meta("i-1").unwrap();
+        assert_eq!(meta.snapshot_id, "snap-newer");
+        assert_eq!(meta.wal_offset, newer.last_wal_offset);
+    }
+
+    /// SNAPSHOT_INSTANCE writes the snapshot store, so it must not run inside
+    /// a compaction pass (or hot-backup staging): it waits for the gate.
+    #[test]
+    fn test_snapshot_instance_waits_for_compaction_gate() {
+        let (_dir, store, handler) = snapshot_fixture();
+        let gate = Arc::new(PlMutex::new(()));
+        handler.set_compaction_gate(gate.clone());
+
+        let held = gate.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut session = test_session();
+                let response = handler.handle(
+                    &mut session,
+                    &Request::new("1", Operation::SnapshotInstance)
+                        .with_params(json!({ "instance_id": "i-1" })),
+                );
+                tx.send(response.is_ok()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "SNAPSHOT_INSTANCE ran while the compaction gate was held"
+            );
+            assert_eq!(store.snapshot_count(), 0);
+            drop(held);
+            assert!(rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("SNAPSHOT_INSTANCE never finished after the gate was released"));
+        });
+        assert_eq!(store.snapshot_count(), 1);
     }
 
     #[test]
