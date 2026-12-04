@@ -233,6 +233,9 @@ pub struct StorageConfig {
     pub allow_flush_all: bool,
     /// Maximum idempotency keys kept per instance (0 = unlimited).
     pub max_idempotency_keys_per_instance: usize,
+    /// Seconds a soft-deleted instance (tombstone) is kept before the
+    /// periodic sweep purges it (0 = keep forever).
+    pub tombstone_retention_secs: u64,
 }
 
 /// Fsync policy for WAL writes.
@@ -259,6 +262,7 @@ impl Default for StorageConfig {
             allow_instance_recreate: true,
             allow_flush_all: false,
             max_idempotency_keys_per_instance: 1000,
+            tombstone_retention_secs: 86400,
         }
     }
 }
@@ -306,6 +310,12 @@ impl StorageConfig {
         if let Some(max) = get("RSTMDB_MAX_IDEMPOTENCY_KEYS_PER_INSTANCE") {
             if let Ok(n) = max.parse() {
                 self.max_idempotency_keys_per_instance = n;
+            }
+        }
+
+        if let Some(secs) = get("RSTMDB_TOMBSTONE_RETENTION_SECS") {
+            if let Ok(n) = secs.parse() {
+                self.tombstone_retention_secs = n;
             }
         }
 
@@ -1060,6 +1070,36 @@ mod tests {
         let mut storage = StorageConfig::default();
         storage.apply_overrides_from(env("not-a-number"));
         assert_eq!(storage.max_idempotency_keys_per_instance, 1000);
+    }
+
+    #[test]
+    fn test_tombstone_retention_default() {
+        assert_eq!(StorageConfig::default().tombstone_retention_secs, 86400);
+        assert_eq!(Config::default().storage.tombstone_retention_secs, 86400);
+    }
+
+    #[test]
+    fn test_tombstone_retention_env_override() {
+        let env = |value: &'static str| {
+            move |key: &str| (key == "RSTMDB_TOMBSTONE_RETENTION_SECS").then(|| value.to_string())
+        };
+
+        let mut storage = StorageConfig::default();
+        storage.apply_overrides_from(env("0"));
+        assert_eq!(storage.tombstone_retention_secs, 0);
+
+        let mut storage = StorageConfig::default();
+        storage.apply_overrides_from(env("not-a-number"));
+        assert_eq!(storage.tombstone_retention_secs, 86400);
+    }
+
+    #[test]
+    fn test_tombstone_retention_from_yaml() {
+        let cfg: Config =
+            serde_norway::from_str("storage: { tombstone_retention_secs: 3600 }\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, 3600);
+        let cfg: Config = serde_norway::from_str("storage:\n  data_dir: ./d\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, 86400);
     }
 
     #[test]

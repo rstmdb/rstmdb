@@ -96,6 +96,10 @@ pub struct Metrics {
     /// Lowest WAL offset a connected replica still needs, as last read by a
     /// compaction pass (primary only); 0 when no replica was connected.
     pub replication_compaction_floor_offset: Gauge,
+    /// Total tombstones purged by the retention sweep.
+    pub tombstones_purged_total: Counter,
+    /// Soft-deleted instances (tombstones) currently held in memory.
+    pub tombstones: Gauge,
 }
 
 impl Metrics {
@@ -304,6 +308,18 @@ impl Metrics {
         ))?;
         registry.register(Box::new(replication_compaction_floor_offset.clone()))?;
 
+        let tombstones_purged_total = Counter::with_opts(Opts::new(
+            "rstmdb_tombstones_purged_total",
+            "Total tombstones (soft-deleted instances) purged after the retention window",
+        ))?;
+        registry.register(Box::new(tombstones_purged_total.clone()))?;
+
+        let tombstones = Gauge::with_opts(Opts::new(
+            "rstmdb_tombstones",
+            "Soft-deleted instances (tombstones) currently held in memory",
+        ))?;
+        registry.register(Box::new(tombstones.clone()))?;
+
         Ok(Self {
             registry,
             connections_total,
@@ -337,6 +353,8 @@ impl Metrics {
             replication_replica_lag_entries,
             replication_replica_last_acked_sequence,
             replication_compaction_floor_offset,
+            tombstones_purged_total,
+            tombstones,
         })
     }
 
@@ -444,6 +462,7 @@ impl Metrics {
 pub fn refresh_engine_gauges(engine: &rstmdb_core::StateMachineEngine, metrics: &Metrics) {
     let instances = engine.get_all_instances();
     metrics.instances_total.set(instances.len() as f64);
+    metrics.tombstones.set(engine.tombstone_count() as f64);
 
     let machines = engine.list_machines();
     let machine_count: usize = machines.values().map(|v| v.len()).sum();
@@ -660,6 +679,7 @@ mod tests {
         metrics.instances_total.set(100.0);
         metrics.machines_total.set(10.0);
         metrics.wal_entries.set(50000.0);
+        metrics.tombstones.set(7.0);
         metrics
             .subscriptions_active
             .with_label_values(&["instance"])
@@ -678,12 +698,15 @@ mod tests {
             .events_forwarded_total
             .with_label_values(&["all"])
             .inc();
+        metrics.tombstones_purged_total.inc_by(3.0);
 
         let encoded = String::from_utf8(metrics.encode()).unwrap();
         assert!(encoded.contains("rstmdb_instances_total 100"));
         assert!(encoded.contains("rstmdb_machines_total 10"));
         assert!(encoded.contains("rstmdb_wal_entries 50000"));
         assert!(encoded.contains("rstmdb_wal_writable 1"));
+        assert!(encoded.contains("rstmdb_tombstones 7"));
+        assert!(encoded.contains("rstmdb_tombstones_purged_total 3"));
     }
 
     #[tokio::test]
