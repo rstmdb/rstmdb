@@ -149,6 +149,11 @@ replication:
   # How often replication lag is checked and logged (seconds)
   lag_check_interval_secs: 10
 
+  # Primary only: how long (seconds) a disconnected replica's last acked
+  # position keeps holding back WAL compaction, so a brief disconnect does not
+  # cost it its segments. 0 releases it as soon as the connection ends.
+  disconnect_retention_secs: 300
+
   # Enable TLS for replication connections (replica -> primary).
   # tls_enabled: false
 

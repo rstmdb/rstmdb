@@ -201,7 +201,7 @@ The boundary is lowered to:
 
 - the snapshot offset of any instance whose snapshot is older than its state (recovery replays its entries after the snapshot),
 - the last `FLUSH_ALL` marker while snapshot files from before it still exist,
-- on a primary, the position of the slowest **connected** replica (see [Compaction and replicas](../operations/replication#compaction-and-replicas)).
+- on a primary, the position of the slowest **connected** replica, or of one disconnected less than `replication.disconnect_retention_secs` ago (see [Compaction and replicas](../operations/replication#compaction-and-replicas)).
 
 An instance whose snapshot is current does not hold the boundary back, so idle instances and tombstones do not keep old segments on disk.
 

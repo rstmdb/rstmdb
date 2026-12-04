@@ -21,10 +21,23 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 async fn spawn_primary() -> PrimaryNode {
+    spawn_primary_opts(PrimaryOpts::default()).await
+}
+
+async fn spawn_primary_opts(opts: PrimaryOpts) -> PrimaryNode {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     drop(listener);
-    Cluster::spawn_primary_with(addr, PrimaryOpts::default()).await
+    Cluster::spawn_primary_with(addr, opts).await
+}
+
+/// Primary options with no disconnect grace window: a replica's floor is
+/// released the moment its connection ends.
+fn no_retention() -> PrimaryOpts {
+    PrimaryOpts {
+        disconnect_retention_secs: 0,
+        ..Default::default()
+    }
 }
 
 /// Writes `n` instances whose context carries `pad` bytes of filler.
@@ -169,7 +182,7 @@ async fn floor_follows_acks() {
 
 #[tokio::test]
 async fn floor_released_on_every_disconnect_path() {
-    let mut cluster = Cluster::spawn(1).await;
+    let mut cluster = Cluster::spawn_with(1, no_retention()).await;
     let mgr = cluster.primary.manager.clone();
     write_large_history(&cluster.primary);
     cluster.wait_converged(Duration::from_secs(10)).await;
@@ -223,7 +236,7 @@ async fn floor_released_on_every_disconnect_path() {
 /// floor — well before the write timeout (10 s) would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evicted_stuck_replica_releases_floor() {
-    let primary = spawn_primary().await;
+    let primary = spawn_primary_opts(no_retention()).await;
     primary
         .engine
         .put_machine("order", 1, &order_machine_def())
@@ -286,7 +299,7 @@ async fn evicted_stuck_replica_releases_floor() {
 /// must end it and release the floor.
 #[tokio::test]
 async fn stalled_catchup_releases_floor() {
-    let primary = spawn_primary().await;
+    let primary = spawn_primary_opts(no_retention()).await;
     write_large_history(&primary);
 
     let _conn = stalled_replica(primary.addr).await;
@@ -392,16 +405,10 @@ async fn pump(
 }
 
 async fn spawn_primary_small_segments() -> PrimaryNode {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    drop(listener);
-    Cluster::spawn_primary_with(
-        addr,
-        PrimaryOpts {
-            segment_size: 4096,
-            ..Default::default()
-        },
-    )
+    spawn_primary_opts(PrimaryOpts {
+        segment_size: 4096,
+        ..Default::default()
+    })
     .await
 }
 
@@ -537,7 +544,12 @@ async fn lagging_connected_replica_keeps_its_segments() {
 /// the old one (no replica connected, so no floor).
 #[tokio::test]
 async fn caught_up_replica_survives_roll_and_compaction_while_down() {
-    let primary = spawn_primary_small_segments().await;
+    // No grace window: compaction must be free to pass the stopped replica.
+    let primary = spawn_primary_opts(PrimaryOpts {
+        segment_size: 4096,
+        ..no_retention()
+    })
+    .await;
     let addr = primary.addr;
     primary
         .engine
@@ -624,7 +636,12 @@ async fn caught_up_replica_survives_roll_and_compaction_while_down() {
 /// with OFFSET_TOO_OLD and halts; it is not silently streamed a gap.
 #[tokio::test]
 async fn disconnected_replica_beyond_compaction_halts() {
-    let primary = spawn_primary_small_segments().await;
+    // No grace window: this models a replica down for longer than it.
+    let primary = spawn_primary_opts(PrimaryOpts {
+        segment_size: 4096,
+        ..no_retention()
+    })
+    .await;
     let addr = primary.addr;
     primary
         .engine

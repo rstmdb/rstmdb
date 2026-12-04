@@ -142,6 +142,7 @@ replication:
 | `tls_enabled`                | replica    | false      | Connect to primary over TLS                                          |
 | `tls_ca_path`                | replica    | —          | Custom CA for verifying the primary's cert                           |
 | `tls_insecure`               | replica    | false      | Skip TLS verification (development only)                             |
+| `disconnect_retention_secs`  | primary    | 300        | How long a disconnected replica's position still holds back compaction (0 = release at once) |
 
 ### Environment Variables
 
@@ -163,6 +164,7 @@ replication:
 | `RSTMDB_REPL_TLS_ENABLED`             | `replication.tls_enabled`               |
 | `RSTMDB_REPL_TLS_CA`                  | `replication.tls_ca_path`               |
 | `RSTMDB_REPL_TLS_INSECURE`            | `replication.tls_insecure`              |
+| `RSTMDB_REPL_DISCONNECT_RETENTION_SECS` | `replication.disconnect_retention_secs` |
 
 ## Async vs Sync Mode
 
@@ -279,9 +281,9 @@ Once the primary has compacted its WAL, seeding from a backup is the only way to
 
 The primary tracks the WAL position each connected replica has acknowledged, including replicas still catching up. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging keeps its place.
 
-Only connected replicas are protected. The primary stops holding segments for a replica as soon as its connection ends, and holds them again only once it reconnects. If a compaction pass runs in between and deletes the replica's position, the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section), even if it reconnects quickly. One exception: a replica that was fully caught up, whose position is exactly the last entry compaction deleted, is still accepted, because `wal/compaction_marker.json` on the primary records that entry.
+When a replica disconnects, the primary keeps its last acknowledged position for `disconnect_retention_secs` (default 300, that is 5 minutes), so a network blip or a restart does not cost it its segments. While that window runs, the warning and the floor holder name the replica with a `(disconnected, expires in Ns)` suffix. A reconnecting replica is tracked as a new connection; the old position simply expires. After the window, the primary no longer holds segments for the replica until it reconnects. If a compaction pass runs then and deletes the replica's position, the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section), and must be restored from a backup. Set `disconnect_retention_secs: 0` to release a replica's position as soon as its connection ends. One exception: a replica that was fully caught up, whose position is exactly the last entry compaction deleted, is still accepted, because `wal/compaction_marker.json` on the primary records that entry.
 
-Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments.
+Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments once `disconnect_retention_secs` has passed.
 
 ## Replica fell behind compacted history
 

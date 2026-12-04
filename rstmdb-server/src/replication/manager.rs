@@ -37,6 +37,16 @@ struct ReplicaInfo {
     last_acked_offset: Arc<AtomicU64>,
 }
 
+/// A replica's entry in the compaction-floor registry.
+struct FloorEntry {
+    /// Acked-offset watermark. Shared with the connection handler while it
+    /// runs; frozen (a private copy) once the connection ends.
+    acked_offset: Arc<AtomicU64>,
+    /// `None` while connected. Once disconnected, the entry keeps holding the
+    /// floor until this instant, then is pruned on the next floor read.
+    expires_at: Option<std::time::Instant>,
+}
+
 /// Tracks the WAL position the tailer has streamed up to.
 ///
 /// Filtering is **offset-based**, not sequence-based, because `wal.append()`
@@ -62,11 +72,13 @@ pub struct ReplicationManager {
     /// Connected replicas by ID.
     replicas: DashMap<String, ReplicaInfo>,
     /// Acked-offset watermark of every replica connection, from the moment
-    /// its handshake is accepted until its connection handler returns. Wider
-    /// than `replicas`: it includes replicas still in catch-up or gap-fill,
-    /// and ones the tailer evicted whose handler has not finished yet. This
-    /// is what bounds compaction (see `compaction_floor`).
-    replica_floors: DashMap<String, Arc<AtomicU64>>,
+    /// its handshake is accepted until its connection handler returns — and,
+    /// frozen, for `disconnect_retention_secs` after that. Wider than
+    /// `replicas`: it includes replicas still in catch-up or gap-fill, ones
+    /// the tailer evicted whose handler has not finished yet, and recently
+    /// disconnected ones. This is what bounds compaction (see
+    /// `compaction_floor`).
+    replica_floors: DashMap<String, FloorEntry>,
     /// Next replica ID counter.
     next_replica_id: AtomicU64,
     /// WAL tailer position — protected by mutex since only the tailer task writes it.
@@ -449,7 +461,8 @@ impl ReplicationManager {
 
         // Pin compaction below this replica from now until this handler
         // returns — through catch-up, gap-fill and live streaming, and
-        // regardless of whether the tailer evicts it from the fan-out map.
+        // regardless of whether the tailer evicts it from the fan-out map —
+        // then for `disconnect_retention_secs` at its last acked offset.
         // Only accepted handshakes get here, so rejected replicas pin nothing.
         let _floor = self.register_floor(&replica_id, last_acked_offset.clone());
 
@@ -904,10 +917,11 @@ impl ReplicationManager {
         }
     }
 
-    /// Lowest WAL offset any connected replica may still need, or `None` when
-    /// no replica is connected. Compaction must not delete history at or past
-    /// this offset. `Some(0)` means a replica needs everything (fresh replica,
-    /// or one that sent no cursor).
+    /// Lowest WAL offset any connected replica — or one disconnected less than
+    /// `disconnect_retention_secs` ago — may still need, or `None` when there
+    /// is none. Compaction must not delete history at or past this offset.
+    /// `Some(0)` means a replica needs everything (fresh replica, or one that
+    /// sent no cursor).
     ///
     /// Covers replicas still catching up, not just those in the fan-out map.
     /// A replica that registers after this was sampled can only have passed
@@ -919,11 +933,27 @@ impl ReplicationManager {
     }
 
     /// [`Self::compaction_floor`] together with the id of the replica holding
-    /// it (the slowest one), for logging why compaction kept segments.
+    /// it (the slowest one), for logging why compaction kept segments. A
+    /// disconnected (retained) holder's id carries a
+    /// ` (disconnected, expires in Ns)` suffix. Prunes expired entries.
     pub fn compaction_floor_holder(&self) -> Option<(String, u64)> {
+        let now = std::time::Instant::now();
+        self.replica_floors
+            .retain(|_, e| e.expires_at.is_none_or(|at| at > now));
         self.replica_floors
             .iter()
-            .map(|r| (r.key().clone(), r.value().load(Ordering::Acquire)))
+            .map(|r| {
+                let entry = r.value();
+                let id = match entry.expires_at {
+                    None => r.key().clone(),
+                    Some(at) => format!(
+                        "{} (disconnected, expires in {}s)",
+                        r.key(),
+                        at.saturating_duration_since(now).as_secs_f64().ceil() as u64
+                    ),
+                };
+                (id, entry.acked_offset.load(Ordering::Acquire))
+            })
             .min_by_key(|(_, offset)| *offset)
     }
 
@@ -942,14 +972,20 @@ impl ReplicationManager {
     }
 
     /// Registers a replica connection's acked-offset watermark in the floor
-    /// registry. The entry is removed when the returned guard drops.
+    /// registry. When the returned guard drops the entry is frozen and kept
+    /// for `disconnect_retention_secs` (removed at once if that is 0).
     fn register_floor(
         self: &Arc<Self>,
         replica_id: &str,
         acked_offset: Arc<AtomicU64>,
     ) -> FloorRegistration {
-        self.replica_floors
-            .insert(replica_id.to_string(), acked_offset);
+        self.replica_floors.insert(
+            replica_id.to_string(),
+            FloorEntry {
+                acked_offset,
+                expires_at: None,
+            },
+        );
         FloorRegistration {
             manager: self.clone(),
             replica_id: replica_id.to_string(),
@@ -1004,8 +1040,11 @@ impl ReplicationManager {
 }
 
 /// Keeps a replica's position in the compaction-floor registry for as long as
-/// its connection handler holds it; dropping it (on any return path, or if the
-/// handler task is aborted) unregisters the replica.
+/// its connection handler holds it. Dropping it (on any return path, or if the
+/// handler task is aborted) marks the replica disconnected: its last acked
+/// offset is frozen and keeps holding the floor for the configured retention
+/// window, or is removed at once when that window is 0. A reconnect registers
+/// a new entry under its new id; the retained one simply expires.
 struct FloorRegistration {
     manager: Arc<ReplicationManager>,
     replica_id: String,
@@ -1013,7 +1052,16 @@ struct FloorRegistration {
 
 impl Drop for FloorRegistration {
     fn drop(&mut self) {
-        self.manager.replica_floors.remove(&self.replica_id);
+        let retention = self.manager.config.disconnect_retention();
+        if retention.is_zero() {
+            self.manager.replica_floors.remove(&self.replica_id);
+            return;
+        }
+        if let Some(mut entry) = self.manager.replica_floors.get_mut(&self.replica_id) {
+            let last = entry.acked_offset.load(Ordering::Acquire);
+            entry.acked_offset = Arc::new(AtomicU64::new(last));
+            entry.expires_at = Some(std::time::Instant::now() + retention);
+        }
     }
 }
 
@@ -1091,6 +1139,20 @@ mod tests {
         ReplicationManager::new(ReplicationConfig::default(), engine, rx, None, None)
     }
 
+    /// A manager whose disconnected replicas keep their floor for `secs`.
+    fn manager_with_retention(
+        engine: Arc<StateMachineEngine>,
+        secs: u64,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Arc<ReplicationManager> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let config = ReplicationConfig {
+            disconnect_retention_secs: secs,
+            ..Default::default()
+        };
+        ReplicationManager::new(config, engine, rx, metrics, None)
+    }
+
     /// Compaction landing after the start position was validated but before
     /// the WAL read must not let the read silently begin at a later segment.
     #[tokio::test]
@@ -1146,7 +1208,7 @@ mod tests {
     async fn compaction_floor_is_min_of_registered_offsets() {
         let dir = tempfile::TempDir::new().unwrap();
         let (engine, first) = multi_segment_engine(dir.path());
-        let mgr = manager_for(engine);
+        let mgr = manager_with_retention(engine, 0, None);
         let a = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 10)));
         let b_off = Arc::new(AtomicU64::new(first));
         let b = mgr.register_floor("replica-b", b_off.clone());
@@ -1179,14 +1241,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (engine, first) = multi_segment_engine(dir.path());
         let metrics = Arc::new(Metrics::new().unwrap());
-        let (_tx, rx) = tokio::sync::broadcast::channel(1);
-        let mgr = ReplicationManager::new(
-            ReplicationConfig::default(),
-            engine,
-            rx,
-            Some(metrics.clone()),
-            None,
-        );
+        let mgr = manager_with_retention(engine, 0, Some(metrics.clone()));
         let source = mgr.compaction_floor_source();
         let gauge = || metrics.replication_compaction_floor_offset.get() as u64;
 
@@ -1197,6 +1252,61 @@ mod tests {
         drop(reg);
         assert_eq!(source(), None);
         assert_eq!(gauge(), 0, "no replica connected: gauge reads 0");
+    }
+
+    /// A replica that disconnects keeps holding the floor at its last acked
+    /// offset for `disconnect_retention_secs`, then releases it.
+    #[tokio::test]
+    async fn disconnected_replica_floor_retained_within_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mgr = manager_with_retention(engine, 2, Some(metrics.clone()));
+        let source = mgr.compaction_floor_source();
+
+        let acked = Arc::new(AtomicU64::new(first));
+        let reg = mgr.register_floor("replica-a", acked.clone());
+        acked.store(first + 5, Ordering::Release);
+        drop(reg);
+        // A write to the old handle after disconnect must not move the floor.
+        acked.store(first + 100, Ordering::Release);
+
+        assert_eq!(mgr.compaction_floor(), Some(first + 5));
+        let (holder, offset) = source().expect("retained floor");
+        assert_eq!(offset, first + 5);
+        assert!(
+            holder.starts_with("replica-a (disconnected, expires in "),
+            "holder {holder:?} should say it is a disconnected replica"
+        );
+        assert_eq!(
+            metrics.replication_compaction_floor_offset.get() as u64,
+            first + 5
+        );
+
+        // A connected replica ahead of it does not hide the retained floor.
+        let _b = mgr.register_floor("replica-b", Arc::new(AtomicU64::new(first + 50)));
+        assert_eq!(mgr.compaction_floor(), Some(first + 5));
+
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert_eq!(mgr.compaction_floor(), Some(first + 50));
+        drop(_b);
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert_eq!(mgr.compaction_floor(), None);
+        assert_eq!(source(), None);
+        assert_eq!(metrics.replication_compaction_floor_offset.get() as u64, 0);
+    }
+
+    /// `disconnect_retention_secs: 0` releases the floor on disconnect.
+    #[tokio::test]
+    async fn zero_retention_releases_immediately() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 0, None);
+        let reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+        assert_eq!(mgr.compaction_floor(), Some(first));
+        drop(reg);
+        assert_eq!(mgr.compaction_floor(), None);
+        assert_eq!(mgr.compaction_floor_holder(), None);
     }
 
     #[tokio::test]

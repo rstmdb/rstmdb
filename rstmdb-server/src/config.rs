@@ -574,6 +574,11 @@ pub struct ReplicationConfig {
     pub tls_ca_path: Option<PathBuf>,
     /// Skip TLS verification (insecure — for development only).
     pub tls_insecure: bool,
+    /// Primary only: how long (seconds) a disconnected replica's last acked
+    /// position keeps holding back WAL compaction, so a brief disconnect
+    /// (network blip, restart) does not cost it its segments. 0 releases the
+    /// position as soon as the connection ends.
+    pub disconnect_retention_secs: u64,
 }
 
 impl Default for ReplicationConfig {
@@ -597,6 +602,7 @@ impl Default for ReplicationConfig {
             tls_enabled: false,
             tls_ca_path: None,
             tls_insecure: false,
+            disconnect_retention_secs: 300,
         }
     }
 }
@@ -699,6 +705,17 @@ impl ReplicationConfig {
         if let Ok(v) = std::env::var("RSTMDB_REPL_TLS_INSECURE") {
             self.tls_insecure = v == "1" || v.to_lowercase() == "true";
         }
+
+        if let Ok(s) = std::env::var("RSTMDB_REPL_DISCONNECT_RETENTION_SECS") {
+            if let Ok(v) = s.parse() {
+                self.disconnect_retention_secs = v;
+            }
+        }
+    }
+
+    /// Returns the disconnected-replica floor retention as Duration.
+    pub fn disconnect_retention(&self) -> Duration {
+        Duration::from_secs(self.disconnect_retention_secs)
     }
 
     /// Returns the sync timeout as Duration.
@@ -900,6 +917,7 @@ mod tests {
         assert!(config.upstream.is_none());
         assert_eq!(config.sync_replicas, 1);
         assert_eq!(config.sync_timeout_ms, 5000);
+        assert_eq!(config.disconnect_retention_secs, 300);
         assert!(config.is_standalone());
         assert!(!config.is_primary());
         assert!(!config.is_replica());
