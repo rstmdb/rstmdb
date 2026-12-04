@@ -5626,10 +5626,10 @@ mod tests {
         assert!(first.applied);
         engine.delete_instance("a", None).unwrap();
         assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        assert!(engine.idempotency_records("a").is_empty());
         engine
             .create_instance("a", "order", 1, json!({}), None)
             .unwrap();
-        assert!(engine.idempotency_records("a").is_empty());
         let again = engine
             .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
             .unwrap();
@@ -5674,7 +5674,7 @@ mod tests {
             .create_instance("a", "order", 1, json!({}), None)
             .unwrap();
         engine.delete_instance("a", None).unwrap();
-        engine.purge_tombstones(i64::MAX);
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
         let err = engine.delete_instance("a", None).unwrap_err();
         assert!(matches!(err, CoreError::InstanceNotFound { .. }));
     }
@@ -5689,7 +5689,7 @@ mod tests {
             .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
             .unwrap();
         engine.delete_instance("a", None).unwrap();
-        engine.purge_tombstones(i64::MAX);
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
         let err = engine
             .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
             .unwrap_err();
