@@ -58,6 +58,12 @@ pub struct ReplicationManager {
     engine: Arc<StateMachineEngine>,
     /// Connected replicas by ID.
     replicas: DashMap<String, ReplicaInfo>,
+    /// Acked-offset watermark of every replica connection, from the moment
+    /// its handshake is accepted until its connection handler returns. Wider
+    /// than `replicas`: it includes replicas still in catch-up or gap-fill,
+    /// and ones the tailer evicted whose handler has not finished yet. This
+    /// is what bounds compaction (see `compaction_floor`).
+    replica_floors: DashMap<String, Arc<AtomicU64>>,
     /// Next replica ID counter.
     next_replica_id: AtomicU64,
     /// WAL tailer position — protected by mutex since only the tailer task writes it.
@@ -125,6 +131,7 @@ impl ReplicationManager {
             config,
             engine,
             replicas: DashMap::new(),
+            replica_floors: DashMap::new(),
             next_replica_id: AtomicU64::new(1),
             tail_position: Mutex::new(TailPosition {
                 sequence: last_seq,
@@ -420,6 +427,27 @@ impl ReplicationManager {
             }
         }
 
+        // Shared ACK watermarks, updated by the reader during BOTH catch-up and
+        // live streaming. Created before catch-up (and before the replica joins
+        // the fan-out map) so catch-up ACKs aren't lost — when the replica later
+        // joins the map its offset watermark already reflects catch-up progress,
+        // so a sync barrier can resolve even if no live writes follow.
+        //
+        // Seed them with the position the replica reported in its handshake: a
+        // reconnecting replica that is already caught up sends no ACKs (there's
+        // nothing to re-stream), so starting from 0 would leave it looking
+        // permanently lagged (`lag = primary_seq - 0`) even though it holds all
+        // the data. Seeding from the handshake reflects what the replica already
+        // has; subsequent ACKs only advance it.
+        let last_acked_sequence = Arc::new(AtomicU64::new(last_sequence));
+        let last_acked_offset = Arc::new(AtomicU64::new(last_primary_offset));
+
+        // Pin compaction below this replica from now until this handler
+        // returns — through catch-up, gap-fill and live streaming, and
+        // regardless of whether the tailer evicts it from the fan-out map.
+        // Only accepted handshakes get here, so rejected replicas pin nothing.
+        let _floor = self.register_floor(&replica_id, last_acked_offset.clone());
+
         // Send sync response
         let resp = ReplicationMessage::ReplicateSyncResponse {
             ok: true,
@@ -437,21 +465,6 @@ impl ReplicationManager {
             last_sequence,
             primary_sequence
         );
-
-        // Shared ACK watermarks, updated by the reader during BOTH catch-up and
-        // live streaming. Created before catch-up (and before the replica joins
-        // the fan-out map) so catch-up ACKs aren't lost — when the replica later
-        // joins the map its offset watermark already reflects catch-up progress,
-        // so a sync barrier can resolve even if no live writes follow.
-        //
-        // Seed them with the position the replica reported in its handshake: a
-        // reconnecting replica that is already caught up sends no ACKs (there's
-        // nothing to re-stream), so starting from 0 would leave it looking
-        // permanently lagged (`lag = primary_seq - 0`) even though it holds all
-        // the data. Seeding from the handshake reflects what the replica already
-        // has; subsequent ACKs only advance it.
-        let last_acked_sequence = Arc::new(AtomicU64::new(last_sequence));
-        let last_acked_offset = Arc::new(AtomicU64::new(last_primary_offset));
 
         // Split the stream BEFORE catch-up. The replica ACKs every entry during
         // catch-up; if we don't drain those ACKs concurrently, the primary's TCP
@@ -832,6 +845,38 @@ impl ReplicationManager {
         }
     }
 
+    /// Lowest WAL offset any connected replica may still need, or `None` when
+    /// no replica is connected. Compaction must not delete history at or past
+    /// this offset. `Some(0)` means a replica needs everything (fresh replica,
+    /// or one that sent no cursor).
+    ///
+    /// Covers replicas still catching up, not just those in the fan-out map.
+    /// A replica that registers after this was sampled can only have passed
+    /// its handshake check against history that existed at the time; if
+    /// compaction then deletes that history, the catch-up read's re-check
+    /// (`read_catchup_entries`) refuses it rather than streaming a gap.
+    pub fn compaction_floor(&self) -> Option<u64> {
+        self.replica_floors
+            .iter()
+            .map(|r| r.value().load(Ordering::Acquire))
+            .min()
+    }
+
+    /// Registers a replica connection's acked-offset watermark in the floor
+    /// registry. The entry is removed when the returned guard drops.
+    fn register_floor(
+        self: &Arc<Self>,
+        replica_id: &str,
+        acked_offset: Arc<AtomicU64>,
+    ) -> FloorRegistration {
+        self.replica_floors
+            .insert(replica_id.to_string(), acked_offset);
+        FloorRegistration {
+            manager: self.clone(),
+            replica_id: replica_id.to_string(),
+        }
+    }
+
     /// Returns the number of connected replicas.
     pub fn connected_replica_count(&self) -> usize {
         self.replicas.len()
@@ -876,6 +921,20 @@ impl ReplicationManager {
     /// Returns the timestamp (Unix ms) of the most recently tailed WAL entry.
     pub fn latest_write_ts_ms(&self) -> u64 {
         self.latest_write_ts_ms.load(Ordering::Acquire)
+    }
+}
+
+/// Keeps a replica's position in the compaction-floor registry for as long as
+/// its connection handler holds it; dropping it (on any return path, or if the
+/// handler task is aborted) unregisters the replica.
+struct FloorRegistration {
+    manager: Arc<ReplicationManager>,
+    replica_id: String,
+}
+
+impl Drop for FloorRegistration {
+    fn drop(&mut self) {
+        self.manager.replica_floors.remove(&self.replica_id);
     }
 }
 
@@ -979,6 +1038,32 @@ mod tests {
         assert_eq!(entries.first().unwrap().1.as_u64(), first);
         assert_eq!(entries.len(), all.len());
         assert!(entries.len() >= 300);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_none_without_replicas() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, _) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine);
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_is_min_of_registered_offsets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine);
+        let a = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 10)));
+        let b_off = Arc::new(AtomicU64::new(first));
+        let b = mgr.register_floor("replica-b", b_off.clone());
+        assert_eq!(mgr.compaction_floor(), Some(first));
+        // Acks move the floor through the shared atomic.
+        b_off.store(first + 20, Ordering::Release);
+        assert_eq!(mgr.compaction_floor(), Some(first + 10));
+        drop(a);
+        assert_eq!(mgr.compaction_floor(), Some(first + 20));
+        drop(b);
+        assert_eq!(mgr.compaction_floor(), None);
     }
 
     #[tokio::test]
