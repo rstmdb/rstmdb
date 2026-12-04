@@ -275,6 +275,14 @@ Catching up a replica from an empty WAL involves sending the entire primary WAL 
 Once the primary has compacted its WAL, seeding from a backup is the only way to add a replica: a replica with an empty data directory asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`.
 :::
 
+## Compaction and replicas
+
+The primary tracks the WAL position each connected replica has acknowledged, including replicas still catching up. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging, or that reconnects right away, resumes where it was.
+
+Only connected replicas are protected. A replica that is down while the primary compacts past its position cannot resume from it: the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section).
+
+Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments.
+
 ## Replica fell behind compacted history
 
 The primary compacts its WAL, so a replica that was disconnected for long enough may ask for history that no longer exists. The primary then refuses the connection with the code `OFFSET_TOO_OLD`. This only happens to a replica that was disconnected while the primary compacted, or to a brand-new replica that connects after compaction has removed the start of the log.
@@ -297,7 +305,7 @@ To recover:
 2. Restore a recent primary backup (snapshots + WAL) into the replica's `storage.data_dir`. Emptying the directory does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
 3. Start the replica.
 
-Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. A replica that shut down fully caught up can resume even after the primary compacted away the segment holding its last entry; `wal/compaction_marker.json` on the primary records that entry. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
 
 If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
 
@@ -317,6 +325,7 @@ When upgrading, upgrade the primary before the replicas. An older primary does n
 | `rstmdb_replication_sync_timeouts_total`                           | Counter  | primary    |
 | `rstmdb_replication_replica_lag_entries{replica_id}`               | GaugeVec | primary    |
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}`       | GaugeVec | primary    |
+| `rstmdb_replication_compaction_floor_offset`                       | Gauge    | primary    |
 | `rstmdb_replication_lag_entries`                                   | Gauge    | replica    |
 | `rstmdb_replication_lag_seconds`                                   | Gauge    | replica    |
 | `rstmdb_replication_halted`                                        | Gauge    | replica    |

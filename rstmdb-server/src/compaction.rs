@@ -23,7 +23,17 @@ pub enum SnapshotMode {
 pub struct SnapshotPass {
     pub snapshots_created: usize,
     pub segments_deleted: usize,
+    /// Offset segments were compacted before (`None`: empty WAL).
+    pub boundary: Option<u64>,
+    /// The boundary the pass would have used without the replica floor, when
+    /// the floor lowered it.
+    pub held_back_by_replica_from: Option<u64>,
 }
+
+/// Lowest WAL offset any connected replica still needs, with the id of the
+/// replica holding it; `None` when no replica is connected. See
+/// `ReplicationManager::compaction_floor_source`.
+pub type ReplicaFloorSource = Arc<dyn Fn() -> Option<(String, u64)> + Send + Sync>;
 
 /// Persists durable state, then deletes WAL segments recovery no longer needs.
 ///
@@ -134,15 +144,60 @@ fn snapshot_and_compact_with(
     }
 
     if let Some(floor) = replica_floor() {
-        lower(floor);
+        if let Some(b) = boundary.filter(|b| floor < *b) {
+            pass.held_back_by_replica_from = Some(b);
+            boundary = Some(floor);
+        }
     }
 
+    pass.boundary = boundary;
     if let Some(before) = boundary {
         pass.segments_deleted = engine
             .wal()
             .compact_before(rstmdb_wal::WalOffset::from_u64(before))?;
     }
 
+    Ok(pass)
+}
+
+/// [`snapshot_and_compact`] bounded by the connected replicas `replicas`
+/// reports (none if `None`). Warns, naming the replica, when that kept WAL
+/// segments the pass would otherwise have deleted.
+pub fn snapshot_and_compact_for_replicas(
+    engine: &StateMachineEngine,
+    store: &SnapshotStore,
+    mode: SnapshotMode,
+    replicas: Option<&ReplicaFloorSource>,
+) -> Result<SnapshotPass, StorageError> {
+    let holder = std::cell::Cell::new(None);
+    let pass = snapshot_and_compact(engine, store, mode, || {
+        let (replica_id, floor) = replicas.and_then(|source| source())?;
+        holder.set(Some(replica_id));
+        Some(floor)
+    })?;
+    let (Some(boundary), Some(replica_id)) = (pass.held_back_by_replica_from, holder.take()) else {
+        return Ok(pass);
+    };
+    // The boundary was lowered to the floor; a floor in the same segment as
+    // the boundary it replaced kept nothing extra.
+    let floor = pass.boundary.unwrap_or_default();
+    let segment = |o: u64| rstmdb_wal::WalOffset::from_u64(o).segment_id();
+    if segment(floor) < segment(boundary) {
+        tracing::warn!(
+            "Compaction kept WAL segments from offset {} for replica {}, the slowest \
+             connected replica; without it the boundary would be {}",
+            floor,
+            replica_id,
+            boundary
+        );
+    } else {
+        tracing::debug!(
+            "Replica {} lowered the compaction boundary from {} to {} within one segment",
+            replica_id,
+            boundary,
+            floor
+        );
+    }
     Ok(pass)
 }
 
@@ -156,6 +211,7 @@ pub struct CompactionManager {
     shutdown: AtomicBool,
     notify: Notify,
     compaction_gate: std::sync::OnceLock<Arc<parking_lot::Mutex<()>>>,
+    replica_floor: std::sync::OnceLock<ReplicaFloorSource>,
 }
 
 impl CompactionManager {
@@ -174,7 +230,14 @@ impl CompactionManager {
             shutdown: AtomicBool::new(false),
             notify: Notify::new(),
             compaction_gate: std::sync::OnceLock::new(),
+            replica_floor: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Keeps WAL segments connected replicas still need: every pass stops
+    /// at the offset `floor` reports (primary only). Set once.
+    pub fn set_replica_floor(&self, floor: ReplicaFloorSource) {
+        let _ = self.replica_floor.set(floor);
     }
 
     /// Shares a mutex with hot-backup staging so the two never overlap:
@@ -237,11 +300,11 @@ impl CompactionManager {
 
         let mut result = CompactionResult::default();
 
-        match snapshot_and_compact(
+        match snapshot_and_compact_for_replicas(
             &self.engine,
             &self.snapshot_store,
             SnapshotMode::Changed,
-            || None,
+            self.replica_floor.get(),
         ) {
             Ok(pass) => {
                 result.snapshots_created = pass.snapshots_created;
@@ -1002,6 +1065,60 @@ mod tests {
 
         drop(store);
         assert_restart_equals(tmp.path(), engine);
+    }
+
+    /// The automatic pass reads the floor set with `set_replica_floor` and
+    /// reports when it held the boundary back.
+    #[test]
+    fn manager_pass_uses_replica_floor() {
+        use serde_json::json;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Arc::new(StateMachineEngine::new(small_wal(tmp.path())).unwrap());
+        let store = Arc::new(SnapshotStore::open(tmp.path().join("snapshots")).unwrap());
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        touch(&engine, "busy", 300, "early");
+        let floor = engine
+            .apply_event(
+                "busy",
+                "TOUCH",
+                json!({"floor": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .wal_offset;
+        touch(&engine, "busy", 700, "late");
+        assert!(segment_of(floor) > first_segment(&engine));
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let mgr =
+            CompactionManager::new(engine.clone(), store.clone(), CompactionConfig::default());
+        let counter = reads.clone();
+        mgr.set_replica_floor(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(("replica-1".to_string(), floor))
+        }));
+        mgr.run_once_for_test();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(first_segment(&engine), segment_of(floor));
+
+        // The same pass reports the boundary it would otherwise have used.
+        let source: ReplicaFloorSource = Arc::new(move || Some(("replica-1".to_string(), floor)));
+        let pass = snapshot_and_compact_for_replicas(
+            &engine,
+            &store,
+            SnapshotMode::Changed,
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(pass.boundary, Some(floor));
+        assert!(pass.held_back_by_replica_from.unwrap() > floor);
     }
 
     #[test]

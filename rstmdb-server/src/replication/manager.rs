@@ -915,10 +915,30 @@ impl ReplicationManager {
     /// compaction then deletes that history, the catch-up read's re-check
     /// (`read_catchup_entries`) refuses it rather than streaming a gap.
     pub fn compaction_floor(&self) -> Option<u64> {
+        self.compaction_floor_holder().map(|(_, offset)| offset)
+    }
+
+    /// [`Self::compaction_floor`] together with the id of the replica holding
+    /// it (the slowest one), for logging why compaction kept segments.
+    pub fn compaction_floor_holder(&self) -> Option<(String, u64)> {
         self.replica_floors
             .iter()
-            .map(|r| r.value().load(Ordering::Acquire))
-            .min()
+            .map(|r| (r.key().clone(), r.value().load(Ordering::Acquire)))
+            .min_by_key(|(_, offset)| *offset)
+    }
+
+    /// Floor source for compaction passes: each read also publishes the floor
+    /// as `rstmdb_replication_compaction_floor_offset` (0 with no replica).
+    pub fn compaction_floor_source(self: &Arc<Self>) -> crate::compaction::ReplicaFloorSource {
+        let manager = self.clone();
+        Arc::new(move || {
+            let holder = manager.compaction_floor_holder();
+            if let Some(ref m) = manager.metrics {
+                m.replication_compaction_floor_offset
+                    .set(holder.as_ref().map_or(0, |(_, offset)| *offset) as f64);
+            }
+            holder
+        })
     }
 
     /// Registers a replica connection's acked-offset watermark in the floor
@@ -1138,6 +1158,45 @@ mod tests {
         assert_eq!(mgr.compaction_floor(), Some(first + 20));
         drop(b);
         assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_holder_names_slowest_replica() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine);
+        assert_eq!(mgr.compaction_floor_holder(), None);
+        let _a = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 10)));
+        let _b = mgr.register_floor("replica-b", Arc::new(AtomicU64::new(first)));
+        assert_eq!(
+            mgr.compaction_floor_holder(),
+            Some(("replica-b".to_string(), first))
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_source_publishes_gauge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let mgr = ReplicationManager::new(
+            ReplicationConfig::default(),
+            engine,
+            rx,
+            Some(metrics.clone()),
+            None,
+        );
+        let source = mgr.compaction_floor_source();
+        let gauge = || metrics.replication_compaction_floor_offset.get() as u64;
+
+        let reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+        assert_eq!(source(), Some(("replica-a".to_string(), first)));
+        assert_eq!(gauge(), first);
+
+        drop(reg);
+        assert_eq!(source(), None);
+        assert_eq!(gauge(), 0, "no replica connected: gauge reads 0");
     }
 
     #[tokio::test]

@@ -206,6 +206,8 @@ Creates a snapshot of a specific instance.
 | `size_bytes` | Snapshot size (only if snapshot store configured) |
 | `checksum` | SHA-256 of snapshot data (only if snapshot store configured) |
 
+If the store already holds a snapshot of the instance at a later WAL offset (taken by a compaction pass that ran first), that snapshot is kept and returned instead.
+
 ### Errors
 
 | Code | Description |
@@ -258,10 +260,11 @@ Triggers WAL compaction.
 
 ### Compaction Process
 
-1. Create snapshot of all instances (or only changed ones unless `force_snapshot`)
-2. Record snapshot offset in WAL
-3. Delete segments before snapshot offset
-4. Update segment index
+1. Write machine definitions and instance snapshots. With `force_snapshot`, every instance whose state changed since its last snapshot gets a new one; without it, only instances that have no snapshot yet.
+2. Compute the boundary: the WAL head, lowered to the oldest entry recovery still needs (an instance whose snapshot trails its state) and, on a primary, to the position of the slowest connected replica.
+3. Delete segments entirely before the boundary.
+
+Segments are deleted only after every snapshot was written; if any write fails, the WAL is left intact.
 
 ```
 Before:

@@ -79,6 +79,7 @@ Emitted only when the server has `replication.role` set to `primary` or `replica
 | `rstmdb_replication_slow_replica_disconnects_total` | Counter | primary | Replicas dropped because their fan-out channel filled |
 | `rstmdb_replication_replica_lag_entries{replica_id}` | GaugeVec | primary | Per-replica lag (entries) from the primary's view |
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}` | GaugeVec | primary | Per-replica last-ACKed WAL sequence |
+| `rstmdb_replication_compaction_floor_offset` | Gauge | primary | WAL offset of the slowest connected replica, as read by the last compaction pass; compaction keeps segments from there on (0 when no replica was connected) |
 | `rstmdb_replication_lag_entries` | Gauge | replica | Entries this replica is behind the primary |
 | `rstmdb_replication_lag_seconds` | Gauge | replica | Time lag versus the primary's latest write |
 

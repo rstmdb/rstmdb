@@ -1421,8 +1421,17 @@ impl CommandHandler {
         } else {
             crate::compaction::SnapshotMode::MissingOnly
         };
-        let pass =
-            crate::compaction::snapshot_and_compact(&self.engine, snapshot_store, mode, || None)?;
+        // Keep the segments connected replicas still need (primary only).
+        let replicas = self
+            .replication_manager
+            .get()
+            .map(|m| m.compaction_floor_source());
+        let pass = crate::compaction::snapshot_and_compact_for_replicas(
+            &self.engine,
+            snapshot_store,
+            mode,
+            replicas.as_ref(),
+        )?;
         let snapshots_created = pass.snapshots_created;
         let segments_deleted = pass.segments_deleted;
         // Estimate bytes reclaimed (segment_size * deleted_count)
