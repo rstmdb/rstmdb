@@ -63,6 +63,17 @@ pub(crate) fn store(dir: &Path, value: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Removes the marker file (no marker). Missing file is fine.
+pub(crate) fn clear(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_file(dir.join(FILE_NAME)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    sync_dir(dir);
+    Ok(())
+}
+
 #[cfg(unix)]
 fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
