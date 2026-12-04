@@ -435,7 +435,7 @@ fn last_seq(engine: &rstmdb_core::StateMachineEngine) -> u64 {
 }
 
 fn segment_of(offset: u64) -> u64 {
-    WalOffset::from_u64(offset).segment_id() as u64
+    WalOffset::from_u64(offset).segment_id()
 }
 
 async fn spawn_replica_on(upstream: SocketAddr, dir: &std::path::Path) -> ReplicaNode {
