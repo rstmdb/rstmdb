@@ -342,6 +342,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let server = Arc::new(server);
 
     // Create and start compaction manager
+    let sweeper_store = snapshot_store.clone();
     let compaction_manager = Arc::new(CompactionManager::new(
         engine.clone(),
         snapshot_store,
@@ -400,6 +401,36 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             cm.run().await;
         }))
     } else {
+        None
+    };
+
+    // Tombstone retention sweep runs on every node. Replicas only purge
+    // memory: snapshot files are the primary's, as with compaction.
+    let retention_secs = config.storage.effective_tombstone_retention_secs();
+    let mut sweeper = rstmdb_server::TombstoneSweeper::new(engine.clone(), retention_secs);
+    if !config.replication.is_replica() {
+        sweeper = sweeper.with_snapshot_store(sweeper_store, compaction_gate.clone());
+    }
+    if let Some(ref m) = metrics {
+        sweeper = sweeper.with_metrics(m.clone());
+    }
+    let sweeper_handle = if retention_secs > 0 {
+        tracing::info!("  Tombstone retention: {}s", retention_secs);
+        if !config.storage.allow_instance_recreate {
+            tracing::warn!(
+                "storage.tombstone_retention_secs={} with allow_instance_recreate=false: \
+                 deleted instance IDs can be re-created once their tombstone is purged",
+                retention_secs
+            );
+        }
+        let sweeper = Arc::new(sweeper);
+        let shutdown_rx = server.subscribe_shutdown();
+        Some(tokio::spawn(sweeper.run(shutdown_rx)))
+    } else if config.storage.tombstone_retention_secs.is_none() {
+        tracing::info!("  Tombstone retention: forever (allow_instance_recreate=false)");
+        None
+    } else {
+        tracing::info!("  Tombstone retention: forever");
         None
     };
 
@@ -493,6 +524,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for replica client to stop
     if let Some(handle) = replica_handle {
+        let _ = handle.await;
+    }
+
+    // Wait for tombstone sweeper to stop
+    if let Some(handle) = sweeper_handle {
         let _ = handle.await;
     }
 

@@ -152,7 +152,7 @@ Deleted instances:
 - Are marked as deleted but not immediately removed
 - Return `INSTANCE_NOT_FOUND` on `GET_INSTANCE` and `APPLY_EVENT`
 - Are excluded from `LIST_INSTANCES` results
-- Are cleaned up during compaction
+- Are kept as a tombstone for the [tombstone retention](#tombstone-retention) window (24 hours by default), then purged
 - Deleting an already-deleted instance is idempotent
 
 ### Re-creating Deleted Instances
@@ -182,7 +182,36 @@ Or via environment variable:
 export RSTMDB_ALLOW_INSTANCE_RECREATE=false
 ```
 
-When disabled, attempting to create an instance with a previously used ID returns `INSTANCE_EXISTS`, even after deletion.
+When disabled, attempting to create an instance with a previously used ID returns `INSTANCE_EXISTS`, even after deletion, for as long as its tombstone is kept. With `allow_instance_recreate: false` and no explicit `tombstone_retention_secs`, tombstones are kept forever, so an ID is never reused. See [Tombstone Retention](#tombstone-retention).
+
+### Tombstone Retention
+
+A deleted instance stays in memory as a tombstone. Every node runs a sweep once a minute that purges tombstones older than `storage.tombstone_retention_secs`:
+
+| `tombstone_retention_secs` | `allow_instance_recreate` | Tombstones are kept |
+|----------------------------|---------------------------|---------------------|
+| not set | `true` (default) | 24 hours (86400 seconds) |
+| not set | `false` | Forever; IDs are never reused |
+| `0` | any | Forever |
+| `N` | any | `N` seconds |
+
+On the primary or a standalone server, the sweep also deletes the tombstone's snapshot file, so the next compaction can release the WAL behind it. Once it has, a restart does not bring the instance back. Until then, a restart restores it as a tombstone with a fresh retention clock. On a primary with auto-compaction disabled, tombstones known only from the WAL get a fresh clock on every restart, as on replicas.
+
+Use the same `storage.allow_instance_recreate` and `storage.tombstone_retention_secs` on every node. Each node derives its retention from its own settings, so a replica left at defaults while the primary disables re-creation purges tombstones after 24 hours, and after it is promoted, deleted IDs can be reused.
+
+After a tombstone is purged, the server no longer knows the ID was ever used:
+
+- `DELETE_INSTANCE` on that ID returns `INSTANCE_NOT_FOUND`.
+- `CREATE_INSTANCE` with that ID succeeds, **even with `allow_instance_recreate: false`**.
+- A `CREATE_INSTANCE` retry that arrives after the delete and the purge creates a new instance instead of returning the old one. Its idempotency key was purged with the tombstone.
+
+:::warning Explicit retention with re-creation disabled
+If you set `allow_instance_recreate: false` **and** an explicit non-zero `tombstone_retention_secs`, deleted IDs **can be reused** once the window has passed. To block reuse forever, leave `tombstone_retention_secs` unset or set it to `0`. Tombstones then accumulate in memory for the lifetime of the data.
+:::
+
+Retention is measured with the server's wall clock. A clock that jumps forward can purge tombstones early.
+
+On replicas, the sweep purges memory only; the snapshot files belong to the primary. See [Replication limitations](../operations/replication#limitations) for the replica-specific caveats.
 
 ## Instance Lifecycle
 
