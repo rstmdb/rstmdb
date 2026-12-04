@@ -153,6 +153,11 @@ pub struct Wal {
     detached: std::sync::OnceLock<(String, String)>,
     /// Start offset of the last record in the newest compacted-away segment.
     compacted_through: Mutex<Option<u64>>,
+    /// Serializes `compact_before`: marker computation, marker store/clear and
+    /// segment deletion form one critical section, so a concurrent call can
+    /// never leave the marker below the newest deleted segment's last record.
+    /// Never taken while holding `current_segment` (append paths don't use it).
+    compaction_lock: Mutex<()>,
     /// I/O statistics counters.
     stats_bytes_written: AtomicU64,
     stats_bytes_read: AtomicU64,
@@ -205,6 +210,7 @@ impl Wal {
             closed: AtomicBool::new(false),
             detached: std::sync::OnceLock::new(),
             compacted_through: Mutex::new(crate::marker::load(&config.dir)),
+            compaction_lock: Mutex::new(()),
             stats_bytes_written: AtomicU64::new(0),
             stats_bytes_read: AtomicU64::new(0),
             stats_writes: AtomicU64::new(0),
@@ -651,6 +657,9 @@ impl Wal {
         // Fail closed before touching any on-disk segment files: once the WAL is
         // detached, in-memory segment paths can point to restored backup files.
         self.check_writable()?;
+
+        // Held for the whole call (see `compaction_lock`).
+        let _compaction = self.compaction_lock.lock();
 
         let target_segment_id = before_offset.segment_id();
 
@@ -1157,6 +1166,40 @@ mod tests {
         match wal.check_replication_start(last, 0) {
             Err(WalError::OffsetTooOld { .. }) => {}
             other => panic!("expected OffsetTooOld, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn concurrent_compactions_never_leave_marker_below_deleted() {
+        for _ in 0..10 {
+            let dir = TempDir::new().unwrap();
+            let wal = Arc::new(Wal::open(tracking_config(dir.path())).unwrap());
+            append_until_segments(&wal, 6);
+            let ids = wal.segment_ids();
+            // Make the highest sealed segment unreadable: compacting past it
+            // must clear the marker, whatever a concurrent lower compaction does.
+            let high = ids[ids.len() - 2];
+            let path = dir.path().join(crate::segment::segment_filename(high));
+            let mut bytes = std::fs::read(&path).unwrap();
+            for b in bytes.iter_mut().take(40) {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            let latest = wal.latest_offset().unwrap();
+            let low = WalOffset::new(ids[3], 0);
+            let a = {
+                let wal = wal.clone();
+                std::thread::spawn(move || wal.compact_before(latest).unwrap())
+            };
+            let b = {
+                let wal = wal.clone();
+                std::thread::spawn(move || wal.compact_before(low).unwrap())
+            };
+            a.join().unwrap();
+            b.join().unwrap();
+            assert_eq!(wal.segment_ids(), vec![*ids.last().unwrap()]);
+            assert_eq!(wal.compacted_through(), None);
         }
     }
 
