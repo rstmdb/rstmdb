@@ -65,7 +65,7 @@ COPY rstmdb-backup/ rstmdb-backup/
 COPY rstmdb-cli/ rstmdb-cli/
 
 # Build the server and CLI
-RUN cargo build --release -p rstmdb -p rstmdb-cli && \
+RUN cargo build --release --locked -p rstmdb -p rstmdb-cli && \
     strip target/release/rstmdb target/release/rstmdb-cli
 
 # ============================================================================

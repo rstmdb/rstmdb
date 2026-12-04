@@ -183,7 +183,11 @@ fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupErr
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let now = time::OffsetDateTime::now_utc();
+    now.replace_nanosecond(0)
+        .unwrap_or(now)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("formatting a UTC timestamp as RFC 3339 cannot fail")
 }
 
 /// Writes a physical backup of `data_dir` (its `wal/` and `snapshots/` subdirs)
@@ -523,5 +527,22 @@ mod tests {
             verify_backup(std::io::Cursor::new(bad)),
             Err(BackupError::BadMagic)
         ));
+    }
+
+    #[test]
+    fn test_now_rfc3339_is_utc_with_second_precision() {
+        let ts = now_rfc3339();
+        // e.g. 2026-12-04T10:30:00Z
+        assert_eq!(ts.len(), 20, "{ts}");
+        let b = ts.as_bytes();
+        assert_eq!(
+            (b[4], b[7], b[10], b[13], b[16], b[19]),
+            (b'-', b'-', b'T', b':', b':', b'Z'),
+            "{ts}"
+        );
+        assert!(ts
+            .chars()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit()));
     }
 }

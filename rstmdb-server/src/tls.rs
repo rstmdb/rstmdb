@@ -2,6 +2,7 @@
 
 use crate::config::{ReplicationConfig, TlsConfig};
 use crate::error::ServerError;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
@@ -73,7 +74,7 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ServerError> 
         .map_err(|e| ServerError::TlsConfig(format!("cannot open cert file {:?}: {}", path, e)))?;
     let mut reader = BufReader::new(file);
 
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ServerError::TlsConfig(format!("invalid cert file {:?}: {}", path, e)))
 }
@@ -83,22 +84,12 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, ServerError> 
         .map_err(|e| ServerError::TlsConfig(format!("cannot open key file {:?}: {}", path, e)))?;
     let mut reader = BufReader::new(file);
 
-    loop {
-        match rustls_pemfile::read_one(&mut reader)
-            .map_err(|e| ServerError::TlsConfig(format!("invalid key file {:?}: {}", path, e)))?
-        {
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
-            None => {
-                return Err(ServerError::TlsConfig(format!(
-                    "no private key found in {:?}",
-                    path
-                )))
-            }
-            _ => continue, // Skip other PEM items (certs, etc.)
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| match e {
+        pem::Error::NoItemsFound => {
+            ServerError::TlsConfig(format!("no private key found in {:?}", path))
         }
-    }
+        e => ServerError::TlsConfig(format!("invalid key file {:?}: {}", path, e)),
+    })
 }
 
 /// Creates a TLS connector for a replica to connect to its primary.
@@ -284,6 +275,74 @@ mod tests {
         match result {
             Err(e) => assert!(e.to_string().contains("client_ca_path not set")),
             Ok(_) => panic!("expected error"),
+        }
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/tls")
+            .join(name)
+    }
+
+    #[test]
+    fn test_load_certs_reads_every_certificate() {
+        assert_eq!(load_certs(&fixture("cert.pem")).unwrap().len(), 1);
+        assert_eq!(load_certs(&fixture("chain.pem")).unwrap().len(), 2);
+        // Non-certificate PEM sections are skipped.
+        assert_eq!(load_certs(&fixture("cert-and-key.pem")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_load_private_key_formats() {
+        assert!(matches!(
+            load_private_key(&fixture("rsa-pkcs1.key")).unwrap(),
+            PrivateKeyDer::Pkcs1(_)
+        ));
+        assert!(matches!(
+            load_private_key(&fixture("rsa-pkcs8.key")).unwrap(),
+            PrivateKeyDer::Pkcs8(_)
+        ));
+        assert!(matches!(
+            load_private_key(&fixture("ec-sec1.key")).unwrap(),
+            PrivateKeyDer::Sec1(_)
+        ));
+        // The first key is found after a certificate in the same file.
+        assert!(matches!(
+            load_private_key(&fixture("cert-and-key.pem")).unwrap(),
+            PrivateKeyDer::Pkcs8(_)
+        ));
+    }
+
+    #[test]
+    fn test_load_private_key_without_key_section() {
+        let err = load_private_key(&fixture("cert.pem")).unwrap_err();
+        assert!(err.to_string().contains("no private key"), "{err}");
+    }
+
+    #[test]
+    fn test_load_private_key_corrupt_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.key");
+        std::fs::write(
+            &path,
+            "-----BEGIN PRIVATE KEY-----\n!!!not base64!!!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_private_key(&path).unwrap_err();
+        assert!(err.to_string().contains("invalid key file"), "{err}");
+    }
+
+    #[test]
+    fn test_create_acceptor_with_real_cert_and_key() {
+        for key in ["rsa-pkcs8.key", "rsa-pkcs1.key"] {
+            let config = TlsConfig {
+                enabled: true,
+                cert_path: Some(fixture("cert.pem")),
+                key_path: Some(fixture(key)),
+                require_client_cert: true,
+                client_ca_path: Some(fixture("chain.pem")),
+            };
+            assert!(create_tls_acceptor(&config).is_ok(), "key {key}");
         }
     }
 }

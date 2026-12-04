@@ -52,7 +52,7 @@ impl Config {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::IoError(path.to_path_buf(), e))?;
-        let config: Config = serde_yaml::from_str(&content)
+        let config: Config = serde_norway::from_str(&content)
             .map_err(|e| ConfigError::ParseError(path.to_path_buf(), e.to_string()))?;
         Ok(config)
     }
@@ -103,7 +103,7 @@ impl Config {
     /// Saves configuration to a YAML file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let path = path.as_ref();
-        let content = serde_yaml::to_string(self)
+        let content = serde_norway::to_string(self)
             .map_err(|e| ConfigError::ParseError(path.to_path_buf(), e.to_string()))?;
         std::fs::write(path, content).map_err(|e| ConfigError::IoError(path.to_path_buf(), e))?;
         Ok(())
@@ -1021,9 +1021,9 @@ mod tests {
     #[test]
     fn test_idempotency_limit_from_yaml() {
         let cfg: Config =
-            serde_yaml::from_str("storage:\n  max_idempotency_keys_per_instance: 0\n").unwrap();
+            serde_norway::from_str("storage:\n  max_idempotency_keys_per_instance: 0\n").unwrap();
         assert_eq!(cfg.storage.max_idempotency_keys_per_instance, 0);
-        let cfg: Config = serde_yaml::from_str("storage:\n  data_dir: ./d\n").unwrap();
+        let cfg: Config = serde_norway::from_str("storage:\n  data_dir: ./d\n").unwrap();
         assert_eq!(cfg.storage.max_idempotency_keys_per_instance, 1000);
     }
 
@@ -1047,8 +1047,8 @@ mod tests {
     #[test]
     fn test_yaml_roundtrip() {
         let config = Config::default();
-        let yaml = serde_yaml::to_string(&config).unwrap();
-        let parsed: Config = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = serde_norway::to_string(&config).unwrap();
+        let parsed: Config = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(parsed.network.bind_addr, config.network.bind_addr);
     }
 }

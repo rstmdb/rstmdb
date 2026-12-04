@@ -1,0 +1,12 @@
+# cargo-deny configuration. CI runs `cargo deny check advisories` on every
+# push and pull request, and weekly so new advisories surface without a code
+# change. See https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+# Any vulnerability, unsound, unmaintained or yanked advisory fails the check.
+# Accepted exceptions must be listed here with the advisory ID and a reason,
+# e.g. { id = "RUSTSEC-0000-0000", reason = "not reachable: ..." }.
+ignore = []
