@@ -9,11 +9,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Replica position: the primary WAL offset consumed and the matching local
-/// WAL sequence.
+/// WAL record (its sequence and offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicationCursor {
     pub primary_offset: u64,
     pub local_sequence: u64,
+    /// Local WAL offset of the record holding the entry at `primary_offset`.
+    /// On resume, the local records after it are the ones to skip. `0` (a
+    /// file written before this field existed) means unknown.
+    #[serde(default)]
+    pub local_offset: u64,
 }
 
 impl ReplicationCursor {
@@ -85,7 +90,40 @@ mod tests {
         ReplicationCursor {
             primary_offset: a,
             local_sequence: b,
+            local_offset: a + b,
         }
+    }
+
+    #[test]
+    fn local_offset_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let c = ReplicationCursor {
+            primary_offset: 42,
+            local_sequence: 7,
+            local_offset: 1_099_511_627_812,
+        };
+        c.store(dir.path()).unwrap();
+        let loaded = ReplicationCursor::load(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, c);
+        assert_eq!(loaded.local_offset, 1_099_511_627_812);
+    }
+
+    #[test]
+    fn file_without_local_offset_loads_with_zero() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            ReplicationCursor::path(dir.path()),
+            br#"{"primary_offset":42,"local_sequence":7}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ReplicationCursor::load(dir.path()).unwrap(),
+            Some(ReplicationCursor {
+                primary_offset: 42,
+                local_sequence: 7,
+                local_offset: 0,
+            })
+        );
     }
 
     #[test]
