@@ -546,6 +546,52 @@ impl Wal {
         segments.keys().next().map(|&id| WalOffset::new(id, 0))
     }
 
+    /// Returns the sequence number of the first record in the earliest
+    /// segment, or `None` if the WAL holds no records.
+    pub fn earliest_sequence(&self) -> Result<Option<u64>, WalError> {
+        let Some(earliest) = self.earliest_offset() else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_from(earliest, Some(1))?
+            .first()
+            .map(|(seq, _, _)| *seq))
+    }
+
+    /// Verifies that replication can start from the given position without
+    /// needing WAL history that compaction already deleted.
+    ///
+    /// With `from_offset > 0` the offset's segment must still exist. With
+    /// `from_offset == 0` the replica resumes after `last_sequence`, so the
+    /// earliest retained record must be at most `last_sequence + 1`.
+    pub fn check_replication_start(
+        &self,
+        from_offset: u64,
+        last_sequence: u64,
+    ) -> Result<(), WalError> {
+        if from_offset > 0 {
+            if let Some(earliest) = self.earliest_offset() {
+                if WalOffset::from_u64(from_offset).segment_id() < earliest.segment_id() {
+                    return Err(WalError::OffsetTooOld {
+                        requested: from_offset,
+                        earliest: earliest.as_u64(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        if let Some(earliest) = self.earliest_sequence()? {
+            let requested = last_sequence.saturating_add(1);
+            if earliest > requested {
+                return Err(WalError::SequenceTooOld {
+                    requested,
+                    earliest,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the latest offset.
     pub fn latest_offset(&self) -> Option<WalOffset> {
         let current = self.current_segment.lock();
@@ -836,6 +882,98 @@ mod tests {
         // Verify all entries can still be read
         let entries = wal.read_from(WalOffset::new(1, 0), None).unwrap();
         assert_eq!(entries.len(), 20);
+    }
+
+    fn small_entry(i: usize) -> WalEntry {
+        WalEntry::ApplyEvent {
+            instance_id: "i-1".to_string(),
+            event: format!("E{}", i),
+            from_state: "s1".to_string(),
+            to_state: "s2".to_string(),
+            payload: serde_json::json!({"data": "test payload"}),
+            ctx: serde_json::json!({}),
+            event_id: None,
+            idempotency_key: None,
+        }
+    }
+
+    fn small_segment_config(dir: &Path) -> WalConfig {
+        WalConfig::new(dir)
+            .with_segment_size(256)
+            .with_fsync_policy(FsyncPolicy::EveryWrite)
+    }
+
+    /// Appends until at least 3 segments exist, then compacts everything
+    /// before the latest offset. Returns the offset of the first append.
+    fn compacted_wal(wal: &Wal) -> u64 {
+        let mut first = None;
+        let mut i = 0;
+        while wal.segment_ids().len() < 3 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            first.get_or_insert(off.as_u64());
+            i += 1;
+        }
+        let latest = wal.latest_offset().unwrap();
+        assert!(wal.compact_before(latest).unwrap() >= 1);
+        first.unwrap()
+    }
+
+    #[test]
+    fn earliest_sequence_empty_wal_is_none() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        assert_eq!(wal.earliest_sequence().unwrap(), None);
+    }
+
+    #[test]
+    fn check_replication_start_ok_before_compaction() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        let mut first = None;
+        for i in 0..200 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            first.get_or_insert(off.as_u64());
+        }
+        assert!(wal.check_replication_start(0, 0).is_ok());
+        assert!(wal.check_replication_start(first.unwrap(), 0).is_ok());
+    }
+
+    #[test]
+    fn check_replication_start_rejects_compacted_offset() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        let first = compacted_wal(&wal);
+
+        match wal.check_replication_start(first, 0) {
+            Err(WalError::OffsetTooOld { requested, .. }) => assert_eq!(requested, first),
+            other => panic!("expected OffsetTooOld, got {:?}", other),
+        }
+
+        let earliest = wal.earliest_offset().unwrap();
+        assert!(wal
+            .check_replication_start(earliest.as_u64() + 1, 0)
+            .is_ok());
+    }
+
+    #[test]
+    fn check_replication_start_rejects_compacted_sequence() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(small_segment_config(dir.path())).unwrap();
+        compacted_wal(&wal);
+
+        let earliest = wal.earliest_sequence().unwrap().unwrap();
+        assert!(earliest > 1);
+        match wal.check_replication_start(0, 0) {
+            Err(WalError::SequenceTooOld {
+                requested,
+                earliest: e,
+            }) => {
+                assert_eq!(requested, 1);
+                assert_eq!(e, earliest);
+            }
+            other => panic!("expected SequenceTooOld, got {:?}", other),
+        }
+        assert!(wal.check_replication_start(0, earliest - 1).is_ok());
     }
 
     #[test]
