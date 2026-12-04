@@ -1362,6 +1362,58 @@ impl StateMachineEngine {
         self.instances.len()
     }
 
+    /// Number of soft-deleted instances (tombstones) still held in memory.
+    pub fn tombstone_count(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|e| e.value().read().is_deleted())
+            .count()
+    }
+
+    /// True for live instances and tombstones.
+    pub fn contains_instance(&self, instance_id: &str) -> bool {
+        self.instances.contains_key(instance_id)
+    }
+
+    /// Remove tombstones whose `deleted_at <= cutoff_ms`, along with their
+    /// idempotency cache entries. Returns the number removed.
+    ///
+    /// Candidates are collected without the write gate; the gate is taken
+    /// exclusively only when there is something to purge, and each candidate
+    /// is re-checked atomically inside `remove_if` (it may have been
+    /// re-created since).
+    pub fn purge_tombstones(&self, cutoff_ms: i64) -> usize {
+        let candidates: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|e| {
+                let i = e.value().read();
+                i.is_deleted() && i.deleted_at.is_some_and(|t| t <= cutoff_ms)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let _gate = self.write_gate.write();
+        let mut removed = 0;
+        for id in candidates {
+            let gone = self
+                .instances
+                .remove_if(&id, |_, lock| {
+                    let i = lock.read();
+                    i.is_deleted() && i.deleted_at.is_some_and(|t| t <= cutoff_ms)
+                })
+                .is_some();
+            if gone {
+                self.idempotency_cache.remove(&id);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     // =========================================================================
     // WAL Access
     // =========================================================================
@@ -5506,5 +5558,141 @@ mod tests {
         }
         let engine = StateMachineEngine::new(wal_config).unwrap();
         assert!(engine.get_machine("future_m", 1).is_err());
+    }
+
+    // =========================================================================
+    // Tombstone purge tests
+    // =========================================================================
+
+    fn tombstone_engine(recreate: bool) -> (TempDir, StateMachineEngine) {
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig::new(dir.path())
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::EveryWrite);
+        let engine = StateMachineEngine::new(config)
+            .unwrap()
+            .with_allow_instance_recreate(recreate);
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        (dir, engine)
+    }
+
+    fn deleted_at_of(engine: &StateMachineEngine, id: &str) -> i64 {
+        engine
+            .instances_for_snapshot()
+            .into_iter()
+            .find(|(i, _)| i.id == id)
+            .and_then(|(i, _)| i.deleted_at)
+            .expect("tombstone with deleted_at")
+    }
+
+    #[test]
+    fn purge_removes_tombstone_after_cutoff_only() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let t = deleted_at_of(&engine, "a");
+
+        assert_eq!(engine.purge_tombstones(t - 1), 0);
+        assert!(engine.contains_instance("a"));
+        assert_eq!(engine.tombstone_count(), 1);
+        assert_eq!(engine.purge_tombstones(t), 1);
+        assert!(!engine.contains_instance("a"));
+        assert_eq!(engine.tombstone_count(), 0);
+    }
+
+    #[test]
+    fn purge_keeps_live_instances() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("b", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 0);
+        assert!(engine.get_instance("b").is_ok());
+    }
+
+    #[test]
+    fn purge_clears_idempotency_cache() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        let first = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        assert!(first.applied);
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        assert!(engine.idempotency_records("a").is_empty());
+        let again = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        assert!(again.applied);
+    }
+
+    #[test]
+    fn purge_skips_recreated_instance() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 0);
+        assert!(engine.get_instance("a").is_ok());
+    }
+
+    #[test]
+    fn recreate_blocked_in_window_allowed_after_purge() {
+        let (_dir, engine) = tombstone_engine(false);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let err = engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InstanceExists { .. }));
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        assert!(engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .is_ok());
+    }
+
+    #[test]
+    fn delete_after_purge_is_not_found() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        engine.purge_tombstones(i64::MAX);
+        let err = engine.delete_instance("a", None).unwrap_err();
+        assert!(matches!(err, CoreError::InstanceNotFound { .. }));
+    }
+
+    #[test]
+    fn apply_with_cached_key_after_purge_is_not_found() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        engine.purge_tombstones(i64::MAX);
+        let err = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InstanceNotFound { .. }));
     }
 }
