@@ -109,7 +109,8 @@ impl Client {
     /// server's role:
     /// - standalone: `{"role": "standalone"}`
     /// - primary: `{"role", "mode", "primary_sequence", "connected_replicas", "replicas": [...]}`
-    /// - replica: `{"role", "upstream", "last_applied_sequence", "primary_sequence", "lag_entries", "lag_seconds"}`
+    /// - replica: `{"role", "upstream", "last_applied_sequence", "primary_sequence", "lag_entries", "lag_seconds", "halted"}`
+    ///   (`halted` is `null`, or the reason replication stopped for good)
     pub async fn replication_status(&self) -> Result<Value, ClientError> {
         self.request(Operation::ReplicationStatus, json!({})).await
     }

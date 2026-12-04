@@ -330,18 +330,29 @@ impl ReplicaClient {
                 code,
             } => {
                 if !ok {
-                    if code.as_deref() == Some(super::protocol::SYNC_CODE_OFFSET_TOO_OLD) {
-                        let reason = format!(
-                            "{}: {}",
+                    let halt_reason = match code.as_deref() {
+                        Some(super::protocol::SYNC_CODE_OFFSET_TOO_OLD) => Some(format!(
+                            "{}: {}; the replica is behind the primary's compacted WAL \
+                             history and must be rebuilt by restoring a recent primary \
+                             backup (snapshots + WAL) into its data dir",
                             super::protocol::SYNC_CODE_OFFSET_TOO_OLD,
-                            error.unwrap_or_default()
-                        );
-                        tracing::error!(
-                            "Replica is behind the primary's compacted WAL history and must be \
-                             rebuilt (restore a primary backup into the data dir, or wipe it and \
-                             re-seed): {}",
-                            reason
-                        );
+                            error.as_deref().unwrap_or_default()
+                        )),
+                        Some(super::protocol::SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY) => Some(format!(
+                            "{}: {}; verify this replica follows the right primary, then \
+                             delete wal/replication_cursor.json in its data dir and restart it",
+                            super::protocol::SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY,
+                            error.as_deref().unwrap_or_default()
+                        )),
+                        _ => None,
+                    };
+                    if let Some(reason) = halt_reason {
+                        // Record the primary's position first so lag and
+                        // REPLICATION_STATUS do not report a halted replica
+                        // as caught up.
+                        self.primary_sequence
+                            .store(primary_sequence, Ordering::Release);
+                        tracing::error!("Replication halted: {}", reason);
                         self.halt(reason);
                         return Ok(());
                     }

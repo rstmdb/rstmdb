@@ -7,7 +7,9 @@ use common::{
     order_machine_def, probe_replication_stream_from, Cluster, PrimaryNode, PrimaryOpts,
     ReplicaNode, ReplicaOpts,
 };
+use rstmdb_protocol::{Operation, Request};
 use rstmdb_server::replication::ReplicationCursor;
+use rstmdb_server::{CommandHandler, Session};
 use rstmdb_wal::WalOffset;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -340,7 +342,11 @@ async fn no_cursor_replica_rejected_when_history_compacted() {
 
     let replica = spawn_replica_on(addr, dir.path(), None).await;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(1) {
+    while replica.client.halted().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "replica never halted"
+        );
         assert_eq!(
             cluster.primary.manager.connected_replica_count(),
             0,
@@ -348,7 +354,7 @@ async fn no_cursor_replica_rejected_when_history_compacted() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(replica.client.halted().is_some());
+    assert_eq!(cluster.primary.manager.connected_replica_count(), 0);
     assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
     replica.stop().await;
 
@@ -397,5 +403,133 @@ async fn replica_halts_on_offset_too_old() {
     assert!(replica.client.halted().is_some());
     replica.stop().await;
 
+    cluster.shutdown();
+}
+
+/// Waits up to 5 s for the replica client to halt and returns the reason.
+async fn wait_halted(replica: &ReplicaNode) -> String {
+    let start = Instant::now();
+    loop {
+        if let Some(reason) = replica.client.halted() {
+            return reason;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "replica never halted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A halted replica must not look caught up: REPLICATION_STATUS carries the
+/// halt reason and the lag against the primary that rejected it.
+#[tokio::test]
+async fn halted_replica_status_reports_halt_and_lag() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    std::fs::remove_file(ReplicationCursor::path(dir.path())).unwrap();
+
+    write_more(&cluster.primary, "d", 300);
+    compact(&cluster.primary);
+
+    let replica = spawn_replica_on(addr, dir.path(), None).await;
+    wait_halted(&replica).await;
+
+    let primary_seq = last_seq(&cluster.primary.engine);
+    assert_eq!(replica.client.primary_sequence(), primary_seq);
+    assert!(replica.client.lag_entries() > 0);
+
+    let handler = CommandHandler::new(replica.engine.clone());
+    handler.set_replica_client(replica.client.clone());
+    let mut session = Session::new(([127, 0, 0, 1], 12345).into(), false);
+    let resp = handler.handle(
+        &mut session,
+        &Request::new("1", Operation::ReplicationStatus),
+    );
+    let status = resp.result.expect("status result");
+    assert_eq!(status["role"], "replica");
+    let halted = status["halted"].as_str().expect("halted must be a string");
+    assert!(halted.contains("OFFSET_TOO_OLD"), "halted: {halted}");
+    assert_eq!(status["primary_sequence"], primary_seq);
+    assert!(status["lag_entries"].as_u64().unwrap() > 0, "{status}");
+
+    replica.stop().await;
+    cluster.shutdown();
+}
+
+/// The primary refuses a resume offset past its own WAL head: the cursor was
+/// recorded against a different primary (e.g. before a failover).
+#[tokio::test]
+async fn primary_rejects_cursor_ahead_of_head() {
+    let primary = spawn_primary(4096).await;
+    write_entries(&primary);
+
+    let ahead = WalOffset::new(1000, 0).as_u64();
+    let probe =
+        probe_replication_stream_from(primary.addr, None, 1, ahead, Duration::from_millis(500))
+            .await;
+    assert_eq!(probe.sync_ok, Some(false));
+    assert_eq!(probe.sync_code.as_deref(), Some("CURSOR_AHEAD_OF_PRIMARY"));
+    assert!(probe.sync_error.is_some());
+    assert!(probe.entries.is_empty());
+}
+
+/// A replica re-pointed at a new primary with a cursor from the old one,
+/// beyond the new primary's head, halts instead of dropping the new
+/// primary's writes as duplicates.
+#[tokio::test]
+async fn replica_halts_when_cursor_ahead_of_primary() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4 * 1024 * 1024).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    let c = ReplicationCursor::load(dir.path())
+        .unwrap()
+        .expect("cursor");
+
+    // A different primary with a much shorter WAL.
+    let other = spawn_primary(4 * 1024 * 1024).await;
+    other
+        .engine
+        .put_machine("order", 1, &order_machine_def())
+        .unwrap();
+    write_more(&other, "n", 3);
+    assert!(other.engine.wal().latest_offset().unwrap().as_u64() < c.primary_offset);
+
+    let replica = spawn_replica_on(other.addr, dir.path(), None).await;
+    let reason = wait_halted(&replica).await;
+    assert!(
+        reason.contains("CURSOR_AHEAD_OF_PRIMARY"),
+        "reason: {reason}"
+    );
+    assert!(
+        reason.contains("replication_cursor.json"),
+        "reason: {reason}"
+    );
+    assert_eq!(other.manager.connected_replica_count(), 0);
+    assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
+    replica.stop().await;
+
+    let _ = other.shutdown_tx.send(());
     cluster.shutdown();
 }

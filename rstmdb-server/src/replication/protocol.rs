@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 /// start offset is older than the primary's retained history.
 pub const SYNC_CODE_OFFSET_TOO_OLD: &str = "OFFSET_TOO_OLD";
 
+/// `code` value on a `ReplicateSyncResponse` meaning the replica's resume
+/// offset lies past the primary's WAL head: its cursor was recorded against a
+/// different primary (e.g. before a failover) and cannot be trusted here.
+pub const SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY: &str = "CURSOR_AHEAD_OF_PRIMARY";
+
 /// Replication protocol messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

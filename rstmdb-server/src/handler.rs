@@ -700,6 +700,7 @@ impl CommandHandler {
                 "primary_sequence": client.primary_sequence(),
                 "lag_entries": client.lag_entries(),
                 "lag_seconds": client.lag_seconds(),
+                "halted": client.halted(),
             }));
         }
 
@@ -3530,6 +3531,8 @@ mod tests {
         assert_eq!(result["primary_sequence"], 0);
         assert_eq!(result["lag_entries"], 0);
         assert_eq!(result["lag_seconds"].as_f64().unwrap(), 0.0);
+        // Not halted: the field is present and null.
+        assert!(result.get("halted").unwrap().is_null());
     }
 
     #[test]
