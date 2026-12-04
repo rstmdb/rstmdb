@@ -210,3 +210,94 @@ async fn floor_released_on_every_disconnect_path() {
 
     cluster.shutdown();
 }
+
+/// A replica that finished catch-up, joined the fan-out, then stopped reading:
+/// its writer parks inside a socket write, the channel fills and the tailer
+/// evicts it. The eviction itself must end the connection and release the
+/// floor — well before the write timeout (10 s) would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evicted_stuck_replica_releases_floor() {
+    let primary = spawn_primary().await;
+    primary
+        .engine
+        .put_machine("order", 1, &order_machine_def())
+        .unwrap();
+    write_padded(&primary, "a", 10, 0);
+
+    // Small history: catch-up fits in socket buffers, so it completes and
+    // the connection joins the fan-out without ever being read.
+    let _conn = stalled_replica(primary.addr).await;
+    let mgr = primary.manager.clone();
+    assert!(
+        wait_for(Duration::from_secs(5), || mgr.connected_replica_count()
+            == 1)
+        .await,
+        "stalled replica never joined the fan-out"
+    );
+    assert!(mgr.compaction_floor().is_some());
+
+    // ~40 MB of live writes: more than the socket buffers plus the
+    // 4096-entry channel, so the tailer evicts it as slow.
+    let writer = {
+        let engine = primary.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            let filler = "x".repeat(8 * 1024);
+            for i in 0..5000 {
+                engine
+                    .create_instance(
+                        &format!("live-{i}"),
+                        "order",
+                        1,
+                        json!({ "i": i, "pad": filler }),
+                        None,
+                    )
+                    .unwrap();
+            }
+        })
+    };
+    assert!(
+        wait_for(Duration::from_secs(10), || mgr.connected_replica_count()
+            == 0)
+        .await,
+        "stuck replica was never evicted"
+    );
+    let evicted_at = Instant::now();
+    assert!(
+        wait_for(Duration::from_secs(10), || mgr.compaction_floor().is_none()).await,
+        "floor still {:?} after eviction",
+        mgr.compaction_floor()
+    );
+    assert!(
+        evicted_at.elapsed() < Duration::from_secs(5),
+        "floor released only after {:?} — by the write timeout, not the eviction",
+        evicted_at.elapsed()
+    );
+    writer.await.unwrap();
+}
+
+/// A connection that never reads during catch-up stalls the primary's
+/// catch-up write; the write timeout (max(3 × heartbeat, 10 s) = 10 s here)
+/// must end it and release the floor.
+#[tokio::test]
+async fn stalled_catchup_releases_floor() {
+    let primary = spawn_primary().await;
+    write_large_history(&primary);
+
+    let _conn = stalled_replica(primary.addr).await;
+    let mgr = primary.manager.clone();
+    assert!(
+        wait_for(Duration::from_secs(5), || mgr.compaction_floor() == Some(0)).await,
+        "stalled replica never registered"
+    );
+    assert_eq!(
+        mgr.connected_replica_count(),
+        0,
+        "should still be catching up"
+    );
+    // The connection stays open (we hold `_conn`) — only the timeout can end it.
+    assert!(
+        wait_for(Duration::from_secs(15), || mgr.compaction_floor().is_none()).await,
+        "floor still {:?} for a connection stalled in catch-up",
+        mgr.compaction_floor()
+    );
+}

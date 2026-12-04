@@ -18,12 +18,15 @@ use rstmdb_wal::{WalError, WalOffset};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{split, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// Information about a connected replica.
 struct ReplicaInfo {
     /// Channel to send entries to this replica's streaming task.
     entry_tx: mpsc::Sender<ReplicationMessage>,
+    /// Fired by the tailer when it evicts this replica as slow, so the
+    /// connection handler ends even if its writer is stuck mid-write.
+    evict_tx: oneshot::Sender<()>,
     /// Last sequence ACKed by this replica. Kept for lag observability only.
     last_acked_sequence: Arc<AtomicU64>,
     /// Highest **primary WAL offset** ACKed by this replica. This — not the
@@ -241,7 +244,9 @@ impl ReplicationManager {
                             replica_id,
                             seq,
                         );
-                        self.replicas.remove(replica_id);
+                        if let Some((_, info)) = self.replicas.remove(replica_id) {
+                            let _ = info.evict_tx.send(());
+                        }
                         if let Some(ref m) = self.metrics {
                             m.replication_slow_replica_disconnects_total.inc();
                         }
@@ -311,7 +316,7 @@ impl ReplicationManager {
                     error: Some("authentication failed".to_string()),
                     code: None,
                 };
-                let _ = Self::send_message(&mut stream, &resp).await;
+                let _ = self.send_message_timed(&mut stream, &resp).await;
                 return;
             }
         }
@@ -351,7 +356,7 @@ impl ReplicationManager {
                 )),
                 code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
             };
-            let _ = Self::send_message(&mut stream, &resp).await;
+            let _ = self.send_message_timed(&mut stream, &resp).await;
             return;
         }
 
@@ -376,7 +381,7 @@ impl ReplicationManager {
                 )),
                 code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
             };
-            let _ = Self::send_message(&mut stream, &resp).await;
+            let _ = self.send_message_timed(&mut stream, &resp).await;
             return;
         }
 
@@ -414,7 +419,7 @@ impl ReplicationManager {
                     error: Some(e.to_string()),
                     code: Some(SYNC_CODE_OFFSET_TOO_OLD.to_string()),
                 };
-                let _ = Self::send_message(&mut stream, &resp).await;
+                let _ = self.send_message_timed(&mut stream, &resp).await;
                 return;
             }
             Err(e) => {
@@ -455,7 +460,8 @@ impl ReplicationManager {
             error: None,
             code: None,
         };
-        if Self::send_message(&mut stream, &resp).await.is_err() {
+        if let Err(e) = self.send_message_timed(&mut stream, &resp).await {
+            self.log_write_failure(&replica_id, "sync response", &e);
             return;
         }
 
@@ -519,7 +525,11 @@ impl ReplicationManager {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Replica {} catch-up failed: {}", replica_id, e);
-                let _ = write_half.shutdown().await;
+                // Abort the reader rather than waiting for EOF: a peer that
+                // stopped reading may never close its side, and this handler
+                // (and its compaction-floor registration) must end now.
+                let _ = tokio::time::timeout(self.write_timeout(), write_half.shutdown()).await;
+                reader_handle.abort();
                 let _ = reader_handle.await;
                 return;
             }
@@ -531,10 +541,12 @@ impl ReplicationManager {
         // fills and it's disconnected as genuinely slow (the intended behavior).
         let (entry_tx, mut entry_rx) =
             mpsc::channel::<ReplicationMessage>(super::REPLICA_CHANNEL_CAPACITY);
+        let (evict_tx, mut evict_rx) = oneshot::channel::<()>();
         self.replicas.insert(
             replica_id.clone(),
             ReplicaInfo {
                 entry_tx,
+                evict_tx,
                 last_acked_sequence: last_acked_sequence.clone(),
                 last_acked_offset: last_acked_offset.clone(),
             },
@@ -559,16 +571,21 @@ impl ReplicationManager {
         {
             tracing::warn!("Replica {} gap-fill failed: {}", replica_id, e);
             self.replicas.remove(&replica_id);
-            let _ = write_half.shutdown().await;
+            let _ = tokio::time::timeout(self.write_timeout(), write_half.shutdown()).await;
+            reader_handle.abort();
             let _ = reader_handle.await;
             return;
         }
 
         // Live streaming loop
         let mgr = self.clone();
+        let writer_replica_id = replica_id.clone();
 
-        // Spawn writer task: sends entries from channel to replica
-        let writer_handle = tokio::spawn(async move {
+        // Spawn writer task: sends entries from channel to replica. Every write
+        // is bounded by `write_timeout`: a peer that keeps its TCP connection
+        // open but stops reading would otherwise park this task forever.
+        let mut writer_handle = tokio::spawn(async move {
+            let timeout = mgr.write_timeout();
             // Heartbeat interval
             let mut heartbeat_interval = tokio::time::interval(mgr.config.heartbeat_interval());
 
@@ -581,7 +598,8 @@ impl ReplicationManager {
                                 Err(_) => continue,
                             };
                             let frame = Encoder::encode_raw(&bytes);
-                            if write_half.write_all(&frame).await.is_err() {
+                            if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
+                                mgr.log_write_failure(&writer_replica_id, "live entry", &e);
                                 break;
                             }
                         }
@@ -605,7 +623,8 @@ impl ReplicationManager {
                             Err(_) => continue,
                         };
                         let frame = Encoder::encode_raw(&bytes);
-                        if write_half.write_all(&frame).await.is_err() {
+                        if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
+                            mgr.log_write_failure(&writer_replica_id, "heartbeat", &e);
                             break;
                         }
                     }
@@ -614,17 +633,65 @@ impl ReplicationManager {
             }
             // Ensure the TCP stream is closed so the replica detects disconnect
             // and enters its reconnect loop instead of blocking on read().
-            let _ = write_half.shutdown().await;
+            let _ = tokio::time::timeout(timeout, write_half.shutdown()).await;
         });
 
-        // Wait for either task to finish
+        // Wait for either task to finish, or for the tailer to evict this
+        // replica. Eviction usually means the writer is parked inside a write
+        // to a peer that stopped reading, so it would not notice the closed
+        // channel; don't wait for it.
+        let mut reader_handle = reader_handle;
         tokio::select! {
-            _ = writer_handle => {},
-            _ = reader_handle => {},
+            _ = &mut writer_handle => {},
+            _ = &mut reader_handle => {},
+            _ = &mut evict_rx => {
+                tracing::warn!("Replica {} evicted; closing its connection", replica_id);
+            },
         }
+        // Whichever branch fired, the connection is over: stop both tasks so
+        // nothing outlives this handler (and its compaction-floor guard).
+        writer_handle.abort();
+        reader_handle.abort();
 
         tracing::info!("Replica {} disconnected", replica_id);
         self.replicas.remove(&replica_id);
+    }
+
+    /// Upper bound on any single write to a replica: `max(3 × heartbeat, 10 s)`.
+    /// A write that takes longer means the peer stopped reading; the
+    /// connection is dropped so it can't pin the compaction floor forever.
+    fn write_timeout(&self) -> std::time::Duration {
+        std::cmp::max(
+            self.config.heartbeat_interval() * 3,
+            std::time::Duration::from_secs(10),
+        )
+    }
+
+    fn log_write_failure(&self, replica_id: &str, what: &str, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            tracing::warn!(
+                "Replica {} write timed out after {:?} ({}); closing connection",
+                replica_id,
+                self.write_timeout(),
+                what
+            );
+        } else {
+            tracing::debug!("Replica {} write failed ({}): {}", replica_id, what, e);
+        }
+    }
+
+    /// Sends one RCPX-framed replication message, bounded by
+    /// [`Self::write_timeout`].
+    async fn send_message_timed<W>(
+        &self,
+        stream: &mut W,
+        msg: &ReplicationMessage,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+        write_timed(stream, &Encoder::encode_raw(&bytes), self.write_timeout()).await
     }
 
     /// Streams catch-up entries to a replica, repeatedly, until it converges on
@@ -697,7 +764,7 @@ impl ReplicationManager {
                 entry,
                 timestamp_ms: now_unix_ms(),
             };
-            Self::send_message(stream, &msg).await?;
+            self.send_message_timed(stream, &msg).await?;
             // Catch-up also advances the streamed high-water: a write can reach
             // replicas via catch-up rather than the live tailer, and the sync
             // barrier must account for it.
@@ -712,7 +779,9 @@ impl ReplicationManager {
         }
 
         if sent > 0 {
-            stream.flush().await?;
+            tokio::time::timeout(self.write_timeout(), stream.flush())
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
             tracing::info!("Sent {} catch-up entries to replica", sent);
         }
 
@@ -748,16 +817,6 @@ impl ReplicationManager {
         wal.check_replication_start(from_offset, last_sequence)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(entries)
-    }
-
-    /// Sends a single replication message over any async stream using RCPX framing.
-    async fn send_message<W>(stream: &mut W, msg: &ReplicationMessage) -> Result<(), std::io::Error>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
-        let frame = Encoder::encode_raw(&bytes);
-        stream.write_all(&frame).await
     }
 
     /// Waits until the current WAL head is durable on enough replicas, or
@@ -936,6 +995,21 @@ impl Drop for FloorRegistration {
     fn drop(&mut self) {
         self.manager.replica_floors.remove(&self.replica_id);
     }
+}
+
+/// Writes `frame` in full, failing with `ErrorKind::TimedOut` if that takes
+/// longer than `timeout` (the peer stopped reading).
+async fn write_timed<W>(
+    stream: &mut W,
+    frame: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(), std::io::Error>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, stream.write_all(frame))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
 /// Returns the current Unix timestamp in milliseconds (0 if clock is before epoch).
