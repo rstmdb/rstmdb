@@ -16,7 +16,7 @@ thiserror.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 uuid.workspace = true
-chrono.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

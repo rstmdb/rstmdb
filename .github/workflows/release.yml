@@ -47,7 +47,7 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
-          cargo build --release --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
+          cargo build --release --locked --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
 
       - name: Prepare artifacts
         run: |
@@ -113,7 +113,7 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
-          cargo build --release --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
+          cargo build --release --locked --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
 
       - name: Build DEB package
         run: |
@@ -178,7 +178,7 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
           fi
-          cargo build --release --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
+          cargo build --release --locked --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
 
       - name: Strip binaries
         run: |
@@ -224,7 +224,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build binaries
-        run: cargo build --release --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
 
       - name: Prepare artifacts
         run: |
@@ -265,7 +265,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build binaries
-        run: cargo build --release --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rstmdb -p rstmdb-cli
 
       - name: Prepare artifacts
         shell: pwsh

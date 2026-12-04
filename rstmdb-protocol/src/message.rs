@@ -1,10 +1,10 @@
 //! JSON message types for RCP requests and responses.
 
 use crate::error::ErrorCode;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use time::OffsetDateTime;
 
 /// RCP operation types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,9 +151,13 @@ impl ResponseError {
 /// Response metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseMeta {
-    /// Server timestamp.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_time: Option<DateTime<Utc>>,
+    /// Server timestamp (RFC 3339 on the wire).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub server_time: Option<OffsetDateTime>,
 
     /// Whether this server is the leader (for cluster mode).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,5 +596,29 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains(r#""code":"NOT_FOUND""#));
         assert!(json.contains(r#""retryable":false"#));
+    }
+
+    #[test]
+    fn test_server_time_wire_format() {
+        let json = r#"{"type":"response","id":"1","status":"ok","meta":{"server_time":"2024-01-15T10:30:00Z"}}"#;
+        let resp: Response = serde_json::from_str(json).unwrap();
+        assert!(resp.meta.server_time.is_some());
+        let out = serde_json::to_value(&resp).unwrap();
+        assert_eq!(out["meta"]["server_time"], "2024-01-15T10:30:00Z");
+
+        let frac = r#"{"type":"response","id":"1","status":"ok","meta":{"server_time":"2024-01-15T10:30:00.123Z"}}"#;
+        let resp: Response = serde_json::from_str(frac).unwrap();
+        let out = serde_json::to_value(&resp).unwrap();
+        assert_eq!(out["meta"]["server_time"], "2024-01-15T10:30:00.123Z");
+
+        let bad =
+            r#"{"type":"response","id":"1","status":"ok","meta":{"server_time":"yesterday"}}"#;
+        assert!(serde_json::from_str::<Response>(bad).is_err());
+
+        // Absent server_time stays absent.
+        let none = r#"{"type":"response","id":"1","status":"ok"}"#;
+        let resp: Response = serde_json::from_str(none).unwrap();
+        assert!(resp.meta.server_time.is_none());
+        assert!(serde_json::to_value(&resp).unwrap().get("meta").is_none());
     }
 }
