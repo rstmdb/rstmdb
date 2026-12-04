@@ -530,6 +530,7 @@ mod tests {
                         machine: "order".into(),
                         version: 1,
                         definition: json!({"states": ["a"], "initial": "a", "transitions": []}),
+                        guard_syntax: rstmdb_wal::GUARD_SYNTAX_STRICT,
                     }],
                     0,
                 )
@@ -553,6 +554,7 @@ mod tests {
             machine: name.into(),
             version: 1,
             definition: json!({"states": ["a"], "initial": "a", "transitions": []}),
+            guard_syntax: rstmdb_wal::GUARD_SYNTAX_STRICT,
         }
     }
 

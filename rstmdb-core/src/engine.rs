@@ -2,11 +2,11 @@
 
 use crate::definition::{MachineDefinition, State};
 use crate::error::CoreError;
-use crate::guard::GuardEvaluator;
+use crate::guard::{GuardEvaluator, GuardParseMode};
 use crate::instance::{IdempotencyRecord, Instance, InstanceSnapshot};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rstmdb_wal::{Wal, WalConfig, WalEntry};
+use rstmdb_wal::{Wal, WalConfig, WalEntry, GUARD_SYNTAX_LEGACY};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -124,6 +124,10 @@ impl IdempotencyScope {
     }
 }
 
+fn is_legacy_guard_syntax(v: &u8) -> bool {
+    *v == GUARD_SYNTAX_LEGACY
+}
+
 /// A persisted machine definition, used to recover definitions whose
 /// PUT_MACHINE WAL entries were removed by compaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +135,9 @@ pub struct MachineRecord {
     pub machine: String,
     pub version: u32,
     pub definition: Value,
+    /// Guard literal syntax version (`0` / omitted = legacy, `>= 1` = strict).
+    #[serde(default, skip_serializing_if = "is_legacy_guard_syntax")]
+    pub guard_syntax: u8,
 }
 
 /// Durable state loaded from outside the WAL (snapshot store) at startup.
@@ -318,10 +325,11 @@ impl StateMachineEngine {
         for record in machines {
             let key = (record.machine.clone(), record.version);
             if !self.definitions.contains_key(&key) {
-                let def = MachineDefinition::from_json(
+                let def = MachineDefinition::from_json_with_mode(
                     &record.machine,
                     record.version,
                     &record.definition,
+                    GuardParseMode::from_guard_syntax(record.guard_syntax),
                 )?;
                 self.definitions.insert(key, Arc::new(def));
             }
@@ -424,6 +432,7 @@ impl StateMachineEngine {
                 machine,
                 version,
                 definition,
+                guard_syntax,
                 ..
             } => {
                 // Skip if definition is empty (old format)
@@ -438,7 +447,12 @@ impl StateMachineEngine {
 
                 let key = (machine.clone(), version);
                 if !self.definitions.contains_key(&key) {
-                    match MachineDefinition::from_json(&machine, version, &definition) {
+                    match MachineDefinition::from_json_with_mode(
+                        &machine,
+                        version,
+                        &definition,
+                        GuardParseMode::from_guard_syntax(guard_syntax),
+                    ) {
                         Ok(def) => {
                             self.definitions.insert(key, Arc::new(def));
                         }
@@ -633,6 +647,7 @@ impl StateMachineEngine {
             ValidatedPutMachine::Create(def) => def,
         };
         let checksum = definition.checksum.clone();
+        let guard_syntax = definition.guard_syntax();
 
         // Write to WAL (include full definition for replay)
         let entry = WalEntry::PutMachine {
@@ -640,6 +655,7 @@ impl StateMachineEngine {
             version,
             definition_hash: checksum.clone(),
             definition: definition_json.clone(),
+            guard_syntax,
         };
         self.wal.append(&entry)?;
 
@@ -1326,6 +1342,7 @@ impl StateMachineEngine {
                 machine: machine.clone(),
                 version: *version,
                 definition: serde_json::to_value(&entry.value().raw)?,
+                guard_syntax: entry.value().guard_syntax(),
             });
         }
         records.sort_by(|a, b| a.machine.cmp(&b.machine).then(a.version.cmp(&b.version)));
@@ -1399,6 +1416,22 @@ fn resolve_transition(
             state: state.to_string(),
             event: event.to_string(),
         })?;
+
+    // Strict guard mode: a missing field fails closed before evaluation, so it can never
+    // make a negated guard or an inequality pass.
+    if definition.strict_guards() {
+        if let Some(path) = guard.and_then(|g| g.first_missing_path(ctx)) {
+            return Err(CoreError::GuardUnknown {
+                path: format!("ctx.{}", path),
+                reason: format!(
+                    "strict_guards: transition '{}' -> '{}' on event '{}'",
+                    state,
+                    to_state.as_str(),
+                    event
+                ),
+            });
+        }
+    }
 
     if !GuardEvaluator::evaluate_opt(guard, ctx) {
         return Err(CoreError::GuardFailed {
@@ -1929,7 +1962,7 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstmdb_wal::FsyncPolicy;
+    use rstmdb_wal::{FsyncPolicy, GUARD_SYNTAX_STRICT};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -2073,6 +2106,198 @@ mod tests {
             .apply_event("i-2", "SHIP", json!({}), None, None, None, None)
             .unwrap();
         assert_eq!(result.to_state, "shipped");
+    }
+
+    fn gate_definition(strict: bool) -> Value {
+        let mut def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [
+                {"from": "open", "event": "CLOSE", "to": "done", "guard": "!ctx.blocked"},
+                {"from": "open", "event": "ACCEPT", "to": "done", "guard": "ctx.status != \"rejected\""}
+            ]
+        });
+        if strict {
+            def["strict_guards"] = json!(true);
+        }
+        def
+    }
+
+    #[test]
+    fn test_strict_guards_reject_missing_negated_field() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({"other": 1}), None)
+            .unwrap();
+        let before = engine.get_instance("g-1").unwrap();
+        let wal_seq_before = engine.wal().next_sequence();
+
+        let err = engine
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap_err();
+        match &err {
+            CoreError::GuardUnknown { path, .. } => assert_eq!(path, "ctx.blocked"),
+            other => panic!("expected GuardUnknown, got {:?}", other),
+        }
+        assert_eq!(err.error_code(), "GUARD_UNKNOWN");
+        assert!(err.to_string().contains("ctx.blocked"));
+
+        let after = engine.get_instance("g-1").unwrap();
+        assert_eq!(after.state, "open");
+        assert_eq!(after.ctx, before.ctx);
+        assert_eq!(after.last_wal_offset, before.last_wal_offset);
+        assert_eq!(engine.wal().next_sequence(), wal_seq_before);
+    }
+
+    #[test]
+    fn test_strict_guards_reject_missing_field_in_inequality() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+
+        let err = engine
+            .apply_event("g-1", "ACCEPT", json!({}), None, None, None, None)
+            .unwrap_err();
+        match &err {
+            CoreError::GuardUnknown { path, .. } => assert_eq!(path, "ctx.status"),
+            other => panic!("expected GuardUnknown, got {:?}", other),
+        }
+        assert_eq!(engine.get_instance("g-1").unwrap().state, "open");
+    }
+
+    #[test]
+    fn test_strict_guards_evaluate_present_fields_normally() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+
+        // Present and true: the negated guard fails the ordinary way.
+        engine
+            .create_instance("g-1", "gate", 1, json!({"blocked": true}), None)
+            .unwrap();
+        let result = engine.apply_event("g-1", "CLOSE", json!({}), None, None, None, None);
+        assert!(matches!(result, Err(CoreError::GuardFailed { .. })));
+
+        // Present and false: passes.
+        engine
+            .create_instance("g-2", "gate", 1, json!({"blocked": false}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-2", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+
+        // Present with an explicit null is a present field, not a missing one.
+        engine
+            .create_instance("g-3", "gate", 1, json!({"blocked": null}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-3", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+    }
+
+    #[test]
+    fn test_lenient_guards_keep_missing_field_as_null() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(false))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+        let result = engine
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(result.to_state, "done");
+    }
+
+    #[test]
+    fn test_strict_guards_survive_wal_replay() {
+        let dir = TempDir::new().unwrap();
+        let config = || {
+            WalConfig::new(dir.path())
+                .with_segment_size(4096)
+                .with_fsync_policy(FsyncPolicy::EveryWrite)
+        };
+        {
+            let engine = StateMachineEngine::new(config()).unwrap();
+            engine
+                .put_machine("gate", 1, &gate_definition(true))
+                .unwrap();
+            engine
+                .create_instance("g-1", "gate", 1, json!({}), None)
+                .unwrap();
+        }
+
+        let engine = StateMachineEngine::new(config()).unwrap();
+        assert!(engine.get_machine("gate", 1).unwrap().strict_guards());
+        let result = engine.apply_event("g-1", "CLOSE", json!({}), None, None, None, None);
+        assert!(matches!(result, Err(CoreError::GuardUnknown { .. })));
+    }
+
+    #[test]
+    fn test_strict_guards_survive_recovery_state_without_wal() {
+        let (_dir1, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+        let (inst, records) = engine
+            .instances_for_snapshot()
+            .into_iter()
+            .find(|(i, _)| i.id == "g-1")
+            .unwrap();
+        let snapshot = InstanceSnapshot::from_instance(&inst, "s-g1").with_idempotency(records);
+        let machines = engine.machine_records().unwrap();
+        let machines_wal_offset = engine.wal().latest_offset().unwrap().as_u64();
+        drop(engine);
+
+        // Recover into a fresh directory with no PutMachine WAL entries (compacted state).
+        let dir2 = TempDir::new().unwrap();
+        let recovered = reopen_with(
+            &dir2,
+            RecoveryState {
+                machines,
+                snapshots: vec![snapshot],
+                machines_wal_offset,
+            },
+        );
+        assert!(recovered.get_machine("gate", 1).unwrap().strict_guards());
+        let err = recovered
+            .apply_event("g-1", "CLOSE", json!({}), None, None, None, None)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::GuardUnknown { .. }));
+    }
+
+    #[test]
+    fn test_put_machine_rejects_empty_guard_path_segments() {
+        let (_dir, engine) = test_engine();
+        for bad_guard in ["ctx.a.", "ctx.a..b"] {
+            let def = json!({
+                "states": ["open", "done"],
+                "initial": "open",
+                "strict_guards": true,
+                "transitions": [
+                    {"from": "open", "event": "GO", "to": "done", "guard": bad_guard}
+                ]
+            });
+            let err = engine.put_machine("bad_path", 1, &def).unwrap_err();
+            assert!(
+                matches!(err, CoreError::InvalidGuard { .. }),
+                "expected InvalidGuard for {bad_guard}, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -3262,6 +3487,66 @@ mod tests {
     }
 
     #[test]
+    fn test_atomic_batch_strict_guard_unknown_commits_nothing() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("gate", 1, &gate_definition(true))
+            .unwrap();
+        engine
+            .create_instance("g-ok", "gate", 1, json!({"blocked": false}), None)
+            .unwrap();
+        let wal_seq_before = engine.wal().next_sequence();
+
+        let err = engine
+            .apply_batch_atomic(&[
+                BatchOp::ApplyEvent {
+                    instance_id: "g-ok".to_string(),
+                    event: "CLOSE".to_string(),
+                    payload: json!({}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+                BatchOp::CreateInstance {
+                    instance_id: "g-missing".to_string(),
+                    machine: "gate".to_string(),
+                    version: 1,
+                    initial_ctx: json!({}),
+                    idempotency_key: None,
+                },
+                BatchOp::ApplyEvent {
+                    instance_id: "g-missing".to_string(),
+                    event: "CLOSE".to_string(),
+                    payload: json!({}),
+                    expected_state: None,
+                    expected_wal_offset: None,
+                    event_id: None,
+                    idempotency_key: None,
+                },
+            ])
+            .unwrap_err();
+        match &err {
+            BatchError::Rejected {
+                index: 2,
+                error: CoreError::GuardUnknown { path, .. },
+            } => assert_eq!(path, "ctx.blocked"),
+            other => panic!(
+                "expected BatchError::Rejected(GuardUnknown) at index 2, got {:?}",
+                other
+            ),
+        }
+
+        // Earlier operations in the batch must not commit when strict guard validation fails.
+        assert_eq!(engine.get_instance("g-ok").unwrap().state, "open");
+        assert!(matches!(
+            engine.get_instance("g-missing"),
+            Err(CoreError::InstanceNotFound { .. })
+        ));
+        assert_eq!(engine.wal().next_sequence(), wal_seq_before);
+    }
+
+    #[test]
     fn test_recovery_from_snapshots_skips_covered_entries() {
         let (dir, engine) = test_engine();
         engine
@@ -3792,6 +4077,7 @@ mod tests {
             version: 1,
             definition_hash: "abc123".to_string(),
             definition: sample_definition(),
+            guard_syntax: GUARD_SYNTAX_STRICT,
         };
 
         let (seq, offset) = engine.apply_replicated_entry(0, entry).unwrap();
@@ -3817,6 +4103,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -3858,6 +4145,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -3913,6 +4201,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -3970,6 +4259,7 @@ mod tests {
                         version: 1,
                         definition_hash: "abc".to_string(),
                         definition: sample_definition(),
+                        guard_syntax: GUARD_SYNTAX_STRICT,
                     },
                 )
                 .unwrap();
@@ -4035,6 +4325,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -4114,6 +4405,7 @@ mod tests {
                     version: 1,
                     definition_hash: "a".to_string(),
                     definition: sample_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -4347,6 +4639,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: loop_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -4398,6 +4691,7 @@ mod tests {
                     version: 1,
                     definition_hash: "abc".to_string(),
                     definition: loop_definition(),
+                    guard_syntax: GUARD_SYNTAX_STRICT,
                 },
             )
             .unwrap();
@@ -4679,5 +4973,279 @@ mod tests {
             )
             .unwrap();
         assert!(!res.applied);
+    }
+
+    #[test]
+    fn test_upgrade_recovery_preserves_legacy_guard_literals() {
+        let dir = TempDir::new().unwrap();
+        let wal_config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite);
+
+        let snap_def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [{
+                "from": "open",
+                "event": "GO",
+                "to": "done",
+                "guard": r#"ctx.path == "C:\dir""#
+            }]
+        });
+        let wal_def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [{
+                "from": "open",
+                "event": "GO",
+                "to": "done",
+                "guard": r#"ctx.s == "a\nb""#
+            }]
+        });
+
+        // Seed a WAL containing a pre-upgrade PutMachine entry (omitting guard_syntax)
+        // with raw backslashes.
+        {
+            let wal = Wal::open(wal_config.clone()).unwrap();
+            let legacy_wal_entry: WalEntry = serde_json::from_value(json!({
+                "type": "put_machine",
+                "machine": "wal_legacy",
+                "version": 1,
+                "definition_hash": "legacy-wal-hash",
+                "definition": wal_def
+            }))
+            .unwrap();
+            wal.append(&legacy_wal_entry).unwrap();
+        }
+
+        // Seed recovery snapshot machines (simulating pre-upgrade machines.json without guard_syntax).
+        let legacy_record: MachineRecord = serde_json::from_value(json!({
+            "machine": "snap_legacy",
+            "version": 1,
+            "definition": snap_def
+        }))
+        .unwrap();
+        assert_eq!(legacy_record.guard_syntax, GUARD_SYNTAX_LEGACY);
+        let recovery = RecoveryState {
+            machines: vec![legacy_record],
+            snapshots: Vec::new(),
+            machines_wal_offset: 0,
+        };
+
+        let engine = StateMachineEngine::new_with_recovery(wal_config, recovery)
+            .expect("recovery must keep persisted legacy guard literals intact");
+
+        let i_snap = engine
+            .create_instance(
+                "i-snap",
+                "snap_legacy",
+                1,
+                json!({ "path": r"C:\dir" }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(i_snap.0.state, "open");
+        let res_snap = engine
+            .apply_event("i-snap", "GO", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(res_snap.to_state, "done");
+
+        engine
+            .create_instance("i-wal", "wal_legacy", 1, json!({ "s": r"a\nb" }), None)
+            .unwrap();
+        let res_wal = engine
+            .apply_event("i-wal", "GO", json!({}), None, None, None, None)
+            .unwrap();
+        assert_eq!(res_wal.to_state, "done");
+
+        // Re-exporting compacted machine records preserves legacy guard_syntax (0 / omitted in JSON)
+        // so later restarts never silently reinterpret pre-upgrade definitions.
+        let exported = engine.machine_records().unwrap();
+        assert!(exported
+            .iter()
+            .all(|r| r.guard_syntax == GUARD_SYNTAX_LEGACY));
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        assert!(!exported_json.contains("guard_syntax"));
+
+        // New PUT_MACHINE submissions still enforce strict JSON escape validation.
+        let err = engine.put_machine("new_strict", 1, &snap_def).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidGuard { .. }));
+    }
+
+    #[test]
+    fn test_strict_guard_escape_survives_restart_and_snapshot_recovery() {
+        let dir = TempDir::new().unwrap();
+        let wal_config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite);
+
+        // guard: ctx.s == "a\"b"   (valid in both modes: Strict decodes a"b, Legacy keeps a\"b)
+        let def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [{
+                "from": "open",
+                "event": "GO",
+                "to": "done",
+                "guard": r#"ctx.s == "a\"b""#
+            }]
+        });
+
+        let persisted_records_json = {
+            let engine = StateMachineEngine::new(wal_config.clone()).unwrap();
+            engine.put_machine("m", 1, &def).unwrap();
+
+            engine
+                .create_instance("i1-ok", "m", 1, json!({ "s": "a\"b" }), None)
+                .unwrap();
+            assert_eq!(
+                engine
+                    .apply_event("i1-ok", "GO", json!({}), None, None, None, None)
+                    .unwrap()
+                    .to_state,
+                "done"
+            );
+
+            engine
+                .create_instance("i1-raw", "m", 1, json!({ "s": r#"a\"b"# }), None)
+                .unwrap();
+            assert!(matches!(
+                engine.apply_event("i1-raw", "GO", json!({}), None, None, None, None),
+                Err(CoreError::GuardFailed { .. })
+            ));
+
+            let records = engine.machine_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].guard_syntax, GUARD_SYNTAX_STRICT);
+            serde_json::to_string(&records).unwrap()
+        };
+
+        // Restart from WAL: PutMachine carries guard_syntax = 1, so Strict semantics remain.
+        {
+            let reopened = StateMachineEngine::new(wal_config).unwrap();
+            reopened
+                .create_instance("i2-ok", "m", 1, json!({ "s": "a\"b" }), None)
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .apply_event("i2-ok", "GO", json!({}), None, None, None, None)
+                    .unwrap()
+                    .to_state,
+                "done"
+            );
+
+            reopened
+                .create_instance("i2-raw", "m", 1, json!({ "s": r#"a\"b"# }), None)
+                .unwrap();
+            assert!(matches!(
+                reopened.apply_event("i2-raw", "GO", json!({}), None, None, None, None),
+                Err(CoreError::GuardFailed { .. })
+            ));
+        }
+
+        // Snapshot/compaction recovery without WAL PutMachine entries also preserves Strict mode.
+        let snap_dir = TempDir::new().unwrap();
+        let records: Vec<MachineRecord> = serde_json::from_str(&persisted_records_json).unwrap();
+        assert_eq!(records[0].guard_syntax, GUARD_SYNTAX_STRICT);
+        let recovered = StateMachineEngine::new_with_recovery(
+            WalConfig::new(snap_dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite),
+            RecoveryState {
+                machines: records,
+                snapshots: Vec::new(),
+                machines_wal_offset: 0,
+            },
+        )
+        .unwrap();
+
+        recovered
+            .create_instance("i3-ok", "m", 1, json!({ "s": "a\"b" }), None)
+            .unwrap();
+        assert_eq!(
+            recovered
+                .apply_event("i3-ok", "GO", json!({}), None, None, None, None)
+                .unwrap()
+                .to_state,
+            "done"
+        );
+
+        recovered
+            .create_instance("i3-raw", "m", 1, json!({ "s": r#"a\"b"# }), None)
+            .unwrap();
+        assert!(matches!(
+            recovered.apply_event("i3-raw", "GO", json!({}), None, None, None, None),
+            Err(CoreError::GuardFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn test_strict_guard_escape_survives_replication_and_failover() {
+        let primary_dir = TempDir::new().unwrap();
+        let replica_dir = TempDir::new().unwrap();
+        let replica_wal =
+            WalConfig::new(replica_dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite);
+
+        let def = json!({
+            "states": ["open", "done"],
+            "initial": "open",
+            "transitions": [{
+                "from": "open",
+                "event": "GO",
+                "to": "done",
+                "guard": r#"ctx.s == "a\"b""#
+            }]
+        });
+
+        let primary = StateMachineEngine::new(
+            WalConfig::new(primary_dir.path()).with_fsync_policy(FsyncPolicy::EveryWrite),
+        )
+        .unwrap();
+        primary.put_machine("m", 1, &def).unwrap();
+
+        let entries = primary
+            .wal()
+            .read_from(rstmdb_wal::WalOffset::from_u64(0), None)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+
+        {
+            let replica = StateMachineEngine::new(replica_wal.clone()).unwrap();
+            for (_seq, offset, entry) in entries {
+                // Round-trip through JSON to match replication wire framing.
+                let wire = serde_json::to_string(&entry).unwrap();
+                let wire_entry: WalEntry = serde_json::from_str(&wire).unwrap();
+                replica
+                    .apply_replicated_entry(offset.as_u64(), wire_entry)
+                    .unwrap();
+            }
+
+            // Failover: promoted replica evaluates guards in Strict mode.
+            replica
+                .create_instance("r-ok", "m", 1, json!({ "s": "a\"b" }), None)
+                .unwrap();
+            assert_eq!(
+                replica
+                    .apply_event("r-ok", "GO", json!({}), None, None, None, None)
+                    .unwrap()
+                    .to_state,
+                "done"
+            );
+
+            replica
+                .create_instance("r-raw", "m", 1, json!({ "s": r#"a\"b"# }), None)
+                .unwrap();
+            assert!(matches!(
+                replica.apply_event("r-raw", "GO", json!({}), None, None, None, None),
+                Err(CoreError::GuardFailed { .. })
+            ));
+        }
+
+        // Restarting the replica from its local WAL keeps Strict mode too.
+        let restarted = StateMachineEngine::new(replica_wal).unwrap();
+        restarted
+            .create_instance("r2-ok", "m", 1, json!({ "s": "a\"b" }), None)
+            .unwrap();
+        assert_eq!(
+            restarted
+                .apply_event("r2-ok", "GO", json!({}), None, None, None, None)
+                .unwrap()
+                .to_state,
+            "done"
+        );
     }
 }

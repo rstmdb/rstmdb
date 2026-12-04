@@ -167,6 +167,7 @@ Client                              Server
 | `INSTANCE_EXISTS`        | Resource    | No        | Instance already exists      |
 | `INVALID_TRANSITION`     | State       | No        | Transition not allowed       |
 | `GUARD_FAILED`           | State       | No        | Guard condition failed       |
+| `GUARD_UNKNOWN`          | State       | No        | Strict guard read a missing field |
 | `CONFLICT`               | Concurrency | No        | State/offset mismatch        |
 | `IDEMPOTENCY_CONFLICT`   | Concurrency | No        | Key reused for another request |
 | `WAL_IO_ERROR`           | System      | Yes       | WAL I/O failure (not retryable when the WAL segment was deleted or replaced) |

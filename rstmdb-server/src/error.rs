@@ -89,6 +89,7 @@ impl ServerError {
                 "INSTANCE_EXISTS" => ErrorCode::InstanceExists,
                 "INVALID_TRANSITION" => ErrorCode::InvalidTransition,
                 "GUARD_FAILED" => ErrorCode::GuardFailed,
+                "GUARD_UNKNOWN" => ErrorCode::GuardUnknown,
                 "CONFLICT" => ErrorCode::Conflict,
                 "IDEMPOTENCY_CONFLICT" => ErrorCode::IdempotencyConflict,
                 "BAD_REQUEST" => ErrorCode::BadRequest,

@@ -22,6 +22,11 @@
 //! - `(ctx.a || ctx.b) && ctx.c` - grouping to change precedence
 //! - `!ctx.disabled` - negation
 //! - `ctx.status == "active"` - string comparison
+//!
+//! Missing fields: [`GuardExpr::evaluate`] reads a path that does not exist in the
+//! context as `null` (so `!ctx.missing` is true). Machines that set
+//! `strict_guards` use [`GuardExpr::first_missing_path`] first, and the engine
+//! rejects the event with `GUARD_UNKNOWN` instead of evaluating the guard.
 
 use crate::error::CoreError;
 use serde_json::Value;
@@ -53,9 +58,49 @@ pub enum GuardExpr {
     Not(Box<GuardExpr>),
 }
 
+/// Controls how guard expressions are validated at parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuardParseMode {
+    /// Strict validation for incoming `PUT_MACHINE` definitions (JSON escape
+    /// decoding and non-empty field path segments).
+    #[default]
+    Strict,
+    /// Legacy pre-upgrade parsing for persisted `machines.json` and WAL replay:
+    /// preserves literal backslashes inside quoted string literals without JSON unescaping
+    /// and tolerates legacy empty path segments.
+    Legacy,
+}
+
+impl GuardParseMode {
+    /// Maps a persisted `guard_syntax` field to its [`GuardParseMode`].
+    ///
+    /// `0` (or an omitted field in pre-upgrade records) maps to [`GuardParseMode::Legacy`];
+    /// any non-zero value maps to [`GuardParseMode::Strict`].
+    pub const fn from_guard_syntax(guard_syntax: u8) -> Self {
+        if guard_syntax == rstmdb_wal::GUARD_SYNTAX_LEGACY {
+            Self::Legacy
+        } else {
+            Self::Strict
+        }
+    }
+
+    /// Returns the persisted `guard_syntax` value for this parse mode.
+    pub const fn to_guard_syntax(self) -> u8 {
+        match self {
+            Self::Legacy => rstmdb_wal::GUARD_SYNTAX_LEGACY,
+            Self::Strict => rstmdb_wal::GUARD_SYNTAX_STRICT,
+        }
+    }
+}
+
 impl GuardExpr {
-    /// Parses a guard expression from a string.
+    /// Parses a guard expression from a string using strict (`PUT_MACHINE`) validation.
     pub fn parse(s: &str) -> Result<Self, CoreError> {
+        Self::parse_with_mode(s, GuardParseMode::Strict)
+    }
+
+    /// Parses a guard expression using an explicit [`GuardParseMode`].
+    pub fn parse_with_mode(s: &str, mode: GuardParseMode) -> Result<Self, CoreError> {
         let s = s.trim();
         if s.is_empty() {
             return Err(CoreError::InvalidGuard {
@@ -63,7 +108,7 @@ impl GuardExpr {
             });
         }
 
-        Parser::new(s).parse_expr()
+        Parser::with_mode(s, mode).parse_expr()
     }
 
     /// Evaluates the guard against a context.
@@ -106,6 +151,59 @@ impl GuardExpr {
             GuardExpr::Not(inner) => !inner.evaluate(ctx),
         }
     }
+
+    /// Returns every context path the expression references, in source order
+    /// (without the `ctx.` prefix). A path referenced twice is listed twice.
+    pub fn referenced_paths(&self) -> Vec<&str> {
+        let mut paths = Vec::new();
+        self.collect_paths(&mut paths);
+        paths
+    }
+
+    /// Returns the first referenced path (in source order, without the `ctx.`
+    /// prefix) that is absent from `ctx`, or `None` if every path is present.
+    ///
+    /// All referenced paths are checked, not only the ones a short-circuiting
+    /// evaluation would read, so the result does not depend on evaluation order.
+    /// A key that is present with an explicit `null` value counts as present.
+    pub fn first_missing_path(&self, ctx: &Value) -> Option<&str> {
+        self.referenced_paths()
+            .into_iter()
+            .find(|path| !has_field(ctx, path))
+    }
+
+    fn collect_paths<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            GuardExpr::Truthy(field)
+            | GuardExpr::Falsy(field)
+            | GuardExpr::Eq(field, _)
+            | GuardExpr::Ne(field, _)
+            | GuardExpr::Gt(field, _)
+            | GuardExpr::Ge(field, _)
+            | GuardExpr::Lt(field, _)
+            | GuardExpr::Le(field, _) => out.push(field.as_str()),
+            GuardExpr::And(left, right) | GuardExpr::Or(left, right) => {
+                left.collect_paths(out);
+                right.collect_paths(out);
+            }
+            GuardExpr::Not(inner) => inner.collect_paths(out),
+        }
+    }
+}
+
+/// Returns true if every segment of the dotted `field` path exists in `ctx`.
+fn has_field(ctx: &Value, field: &str) -> bool {
+    let mut current = ctx;
+    for part in field.split('.') {
+        match current {
+            Value::Object(map) => match map.get(part) {
+                Some(next) => current = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn get_field(ctx: &Value, field: &str) -> Value {
@@ -160,11 +258,21 @@ fn as_f64(value: &Value) -> Option<f64> {
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    mode: GuardParseMode,
 }
 
 impl<'a> Parser<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self::with_mode(input, GuardParseMode::Strict)
+    }
+
+    fn with_mode(input: &'a str, mode: GuardParseMode) -> Self {
+        Self {
+            input,
+            pos: 0,
+            mode,
+        }
     }
 
     fn parse_expr(&mut self) -> Result<GuardExpr, CoreError> {
@@ -312,6 +420,11 @@ impl<'a> Parser<'a> {
                 reason: "empty field name".to_string(),
             });
         }
+        if self.mode == GuardParseMode::Strict && field.split('.').any(|seg| seg.is_empty()) {
+            return Err(CoreError::InvalidGuard {
+                reason: format!("invalid field path 'ctx.{}': empty path segment", field),
+            });
+        }
 
         Ok(field.to_string())
     }
@@ -352,14 +465,25 @@ impl<'a> Parser<'a> {
                 reason: "expected string".to_string(),
             });
         }
+        let quote_start = self.pos;
         self.pos += 1;
+        let content_start = self.pos;
 
-        let start = self.pos;
         while let Some(c) = self.peek_char() {
             if c == '"' {
-                let s = self.slice(start..self.pos)?;
+                let value = match self.mode {
+                    GuardParseMode::Strict => {
+                        let raw = self.slice(quote_start..self.pos + 1)?;
+                        serde_json::from_str::<String>(raw).map_err(|e| {
+                            CoreError::InvalidGuard {
+                                reason: format!("invalid string literal: {}", e),
+                            }
+                        })?
+                    }
+                    GuardParseMode::Legacy => self.slice(content_start..self.pos)?.to_string(),
+                };
                 self.pos += 1;
-                return Ok(Value::String(s.to_string()));
+                return Ok(Value::String(value));
             }
             if c == '\\' {
                 // skip the backslash, then the escaped char by its width, so a
@@ -507,13 +631,41 @@ mod tests {
         let guard = GuardExpr::parse("ctx.a\u{00A0}==\u{00A0}1").unwrap();
         assert!(guard.evaluate(&json!({ "a": 1 })));
         assert!(!guard.evaluate(&json!({ "a": 2 })));
-        // Multi-byte char after backslash escape does not land mid-char:
-        let guard = GuardExpr::parse("ctx.s == \"a\\éb\"").unwrap();
+        // Multi-byte char after backslash escape does not land mid-char;
+        // unrecognized escapes fail loudly without panicking.
+        assert!(matches!(
+            GuardExpr::parse("ctx.s == \"a\\éb\""),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        assert!(matches!(
+            GuardExpr::parse("ctx.s == \"a\\🎉b\""),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        // Valid escaped backslash followed by multi-byte char decodes properly:
+        let guard = GuardExpr::parse("ctx.s == \"a\\\\éb\"").unwrap();
         assert!(guard.evaluate(&json!({ "s": "a\\éb" })));
-        let guard = GuardExpr::parse("ctx.s == \"a\\🎉b\"").unwrap();
+        let guard = GuardExpr::parse("ctx.s == \"a\\\\🎉b\"").unwrap();
         assert!(guard.evaluate(&json!({ "s": "a\\🎉b" })));
         // Trailing backslash at EOF is rejected cleanly without panicking:
         assert!(GuardExpr::parse("ctx.s == \"abc\\").is_err());
+    }
+
+    #[test]
+    fn test_string_literal_escape_decoding() {
+        let guard = GuardExpr::parse(r#"ctx.s == "a\"b\\c\nd\te""#).unwrap();
+        assert!(guard.evaluate(&json!({ "s": "a\"b\\c\nd\te" })));
+
+        let guard = GuardExpr::parse(r#"ctx.s == "caf\u00E9""#).unwrap();
+        assert!(guard.evaluate(&json!({ "s": "café" })));
+
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.s == "\q""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.s == "\u12""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
     }
 
     #[test]
@@ -790,9 +942,81 @@ mod tests {
     }
 
     #[test]
+    fn test_referenced_paths_in_source_order() {
+        let guard = GuardExpr::parse("(ctx.a || !ctx.b.c) && ctx.d != \"x\" && ctx.e > 1").unwrap();
+        assert_eq!(guard.referenced_paths(), vec!["a", "b.c", "d", "e"]);
+    }
+
+    #[test]
+    fn test_first_missing_path() {
+        let guard = GuardExpr::parse("!ctx.blocked").unwrap();
+        assert_eq!(guard.first_missing_path(&json!({})), Some("blocked"));
+        assert_eq!(guard.first_missing_path(&json!({"blocked": false})), None);
+        // An explicit null is present, not missing.
+        assert_eq!(guard.first_missing_path(&json!({"blocked": null})), None);
+        // A non-object context has no fields.
+        assert_eq!(guard.first_missing_path(&json!(null)), Some("blocked"));
+
+        // Nested: a missing intermediate, or a non-object intermediate, is missing.
+        let guard = GuardExpr::parse("ctx.order.paid").unwrap();
+        assert_eq!(guard.first_missing_path(&json!({})), Some("order.paid"));
+        assert_eq!(
+            guard.first_missing_path(&json!({"order": 5})),
+            Some("order.paid")
+        );
+        assert_eq!(
+            guard.first_missing_path(&json!({"order": {"paid": true}})),
+            None
+        );
+
+        // Every path is checked, even one a short-circuit would skip.
+        let guard = GuardExpr::parse("ctx.a || ctx.b").unwrap();
+        assert_eq!(guard.first_missing_path(&json!({"a": true})), Some("b"));
+    }
+
+    #[test]
     fn test_not_with_comparison() {
         let guard = GuardExpr::parse("!(ctx.amount > 100)").unwrap();
         assert!(guard.evaluate(&json!({"amount": 50})));
         assert!(!guard.evaluate(&json!({"amount": 150})));
+    }
+
+    #[test]
+    fn test_legacy_mode_preserves_raw_backslashes() {
+        // Legacy mode preserves pre-upgrade literal backslash semantics
+        // so stored machines.json and WAL definitions never break or change meaning.
+        let win_path =
+            GuardExpr::parse_with_mode(r#"ctx.path == "C:\dir""#, GuardParseMode::Legacy)
+                .expect("legacy mode accepts unescaped backslash");
+        assert!(win_path.evaluate(&json!({ "path": r"C:\dir" })));
+
+        let raw_esc = GuardExpr::parse_with_mode(r#"ctx.s == "a\nb""#, GuardParseMode::Legacy)
+            .expect("legacy mode preserves raw \\n");
+        assert!(raw_esc.evaluate(&json!({ "s": r"a\nb" })));
+        assert!(!raw_esc.evaluate(&json!({ "s": "a\nb" })));
+
+        // Strict mode rejects invalid escapes and decodes \n to newline.
+        assert!(matches!(
+            GuardExpr::parse(r#"ctx.path == "C:\dir""#),
+            Err(CoreError::InvalidGuard { .. })
+        ));
+        let decoded = GuardExpr::parse(r#"ctx.s == "a\nb""#).unwrap();
+        assert!(decoded.evaluate(&json!({ "s": "a\nb" })));
+    }
+
+    #[test]
+    fn test_strict_mode_rejects_empty_path_segments() {
+        for expr in ["ctx.a.", "ctx.a..b", "ctx..a", "ctx.a..b == 1"] {
+            let err = GuardExpr::parse(expr).unwrap_err();
+            match err {
+                CoreError::InvalidGuard { reason } => assert!(
+                    reason.contains("empty path segment"),
+                    "unexpected reason for {expr}: {reason}"
+                ),
+                other => panic!("expected InvalidGuard for {expr}, got {other:?}"),
+            }
+            // Persisted pre-upgrade definitions still recover under Legacy mode.
+            assert!(GuardExpr::parse_with_mode(expr, GuardParseMode::Legacy).is_ok());
+        }
     }
 }

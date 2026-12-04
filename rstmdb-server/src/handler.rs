@@ -2609,6 +2609,49 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_event_strict_guard_missing_field_is_guard_unknown() {
+        let (_dir, handler, mut session) = test_handler();
+
+        let put_request = Request::new("1", Operation::PutMachine).with_params(json!({
+            "machine": "gate",
+            "version": 1,
+            "definition": {
+                "states": ["open", "done"],
+                "initial": "open",
+                "strict_guards": true,
+                "transitions": [
+                    {"from": "open", "event": "CLOSE", "to": "done", "guard": "!ctx.blocked"}
+                ]
+            }
+        }));
+        assert!(handler.handle(&mut session, &put_request).is_ok());
+
+        let create_request = Request::new("2", Operation::CreateInstance).with_params(json!({
+            "instance_id": "g-1",
+            "machine": "gate",
+            "version": 1
+        }));
+        assert!(handler.handle(&mut session, &create_request).is_ok());
+
+        let apply_request = Request::new("3", Operation::ApplyEvent).with_params(json!({
+            "instance_id": "g-1",
+            "event": "CLOSE"
+        }));
+        let response = handler.handle(&mut session, &apply_request);
+        let error = response
+            .error
+            .expect("strict guard must reject a missing field");
+        assert_eq!(error.code, ErrorCode::GuardUnknown);
+        assert!(error.message.contains("ctx.blocked"));
+
+        let get_request = Request::new("4", Operation::GetInstance).with_params(json!({
+            "instance_id": "g-1"
+        }));
+        let response = handler.handle(&mut session, &get_request);
+        assert_eq!(response.result.unwrap()["state"], "open");
+    }
+
+    #[test]
     fn test_max_machine_versions_limit() {
         let dir = TempDir::new().unwrap();
         let config = WalConfig::new(dir.path())
@@ -3010,6 +3053,71 @@ mod tests {
         .unwrap();
         assert_eq!(engine.instance_count(), 0);
         assert!(engine.get_machine("order", 1).is_err());
+    }
+
+    #[test]
+    fn test_strict_guards_survive_compaction_and_restart() {
+        let dir = TempDir::new().unwrap();
+        let wal_dir = dir.path().join("wal");
+        let snap_dir = dir.path().join("snapshots");
+        let wal_config = || {
+            WalConfig::new(&wal_dir)
+                .with_segment_size(4096)
+                .with_fsync_policy(FsyncPolicy::EveryWrite)
+        };
+        let store = Arc::new(SnapshotStore::open(&snap_dir).unwrap());
+        let engine = Arc::new(StateMachineEngine::new(wal_config()).unwrap());
+        engine
+            .put_machine(
+                "gate",
+                1,
+                &json!({
+                    "states": ["open", "done"],
+                    "initial": "open",
+                    "strict_guards": true,
+                    "transitions": [
+                        {"from": "open", "event": "CLOSE", "to": "done", "guard": "!ctx.blocked"}
+                    ]
+                }),
+            )
+            .unwrap();
+        engine
+            .create_instance("g-1", "gate", 1, json!({}), None)
+            .unwrap();
+        let pass = crate::compaction::snapshot_and_compact(
+            &engine,
+            &store,
+            crate::compaction::SnapshotMode::Changed,
+        )
+        .unwrap();
+        assert_eq!(pass.snapshots_created, 1);
+        drop(engine);
+
+        // Clear the WAL directory to simulate segment deletion after compaction,
+        // so recovery must come solely from machines.json and snapshots on disk.
+        std::fs::remove_dir_all(&wal_dir).unwrap();
+        std::fs::create_dir_all(&wal_dir).unwrap();
+
+        let store = SnapshotStore::open(&snap_dir).unwrap();
+        let recovery = store.load_recovery_state().unwrap();
+        let engine =
+            Arc::new(StateMachineEngine::new_with_recovery(wal_config(), recovery).unwrap());
+        assert!(engine.get_machine("gate", 1).unwrap().strict_guards());
+
+        let handler = CommandHandler::new(engine);
+        let mut session = test_session();
+        let response = handler.handle(
+            &mut session,
+            &Request::new("1", Operation::ApplyEvent).with_params(json!({
+                "instance_id": "g-1",
+                "event": "CLOSE"
+            })),
+        );
+        let error = response
+            .error
+            .expect("strict guard must reject missing field after compaction");
+        assert_eq!(error.code, ErrorCode::GuardUnknown);
+        assert!(error.message.contains("ctx.blocked"), "{}", error.message);
     }
 
     #[test]

@@ -13,9 +13,14 @@
 //!   ]
 //! }
 //! ```
+//!
+//! Setting the optional `"strict_guards": true` makes every guard of the machine
+//! fail closed on a missing context field: an event whose guard references a
+//! path absent from the instance context is rejected with `GUARD_UNKNOWN`
+//! instead of reading the path as `null`.
 
 use crate::error::CoreError;
-use crate::guard::GuardExpr;
+use crate::guard::{GuardExpr, GuardParseMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -114,6 +119,13 @@ pub struct MachineDefinitionRaw {
     /// Transitions.
     pub transitions: Vec<Transition>,
 
+    /// Strict guard mode. When true, a guard that references a context path the
+    /// instance does not have is rejected with `GUARD_UNKNOWN` instead of reading
+    /// the path as `null`. Omitted from the serialized form when false, so the
+    /// checksum of a definition without the flag is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_guards: bool,
+
     /// Optional metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
@@ -142,6 +154,9 @@ pub struct MachineDefinition {
 
     /// Hash of the definition for integrity checks.
     pub checksum: String,
+
+    /// Guard parse mode recorded when this definition was accepted/loaded.
+    guard_parse_mode: GuardParseMode,
 }
 
 impl MachineDefinition {
@@ -171,15 +186,35 @@ impl MachineDefinition {
         version: u32,
         json: &serde_json::Value,
     ) -> Result<Self, CoreError> {
-        let raw: MachineDefinitionRaw = serde_json::from_value(json.clone())?;
-        Self::from_raw(name, version, raw)
+        Self::from_json_with_mode(name, version, json, GuardParseMode::Strict)
     }
 
-    /// Creates a machine definition from raw parts.
+    /// Parses a machine definition using an explicit [`GuardParseMode`].
+    pub fn from_json_with_mode(
+        name: impl Into<String>,
+        version: u32,
+        json: &serde_json::Value,
+        mode: GuardParseMode,
+    ) -> Result<Self, CoreError> {
+        let raw: MachineDefinitionRaw = serde_json::from_value(json.clone())?;
+        Self::from_raw_with_mode(name, version, raw, mode)
+    }
+
+    /// Creates a machine definition from raw parts using strict guard validation.
     pub fn from_raw(
         name: impl Into<String>,
         version: u32,
         raw: MachineDefinitionRaw,
+    ) -> Result<Self, CoreError> {
+        Self::from_raw_with_mode(name, version, raw, GuardParseMode::Strict)
+    }
+
+    /// Creates a machine definition from raw parts using an explicit [`GuardParseMode`].
+    pub fn from_raw_with_mode(
+        name: impl Into<String>,
+        version: u32,
+        raw: MachineDefinitionRaw,
+        mode: GuardParseMode,
     ) -> Result<Self, CoreError> {
         let name = name.into();
 
@@ -206,7 +241,17 @@ impl MachineDefinition {
 
             // Parse guard if present
             let guard = if let Some(guard_str) = &t.guard {
-                Some(GuardExpr::parse(guard_str)?)
+                Some(
+                    GuardExpr::parse_with_mode(guard_str, mode).map_err(|e| match e {
+                        CoreError::InvalidGuard { reason } => CoreError::InvalidGuard {
+                            reason: format!(
+                                "machine '{}:{}' guard '{}': {}",
+                                name, version, guard_str, reason
+                            ),
+                        },
+                        other => other,
+                    })?,
+                )
             } else {
                 None
             };
@@ -246,7 +291,18 @@ impl MachineDefinition {
             transitions,
             raw,
             checksum,
+            guard_parse_mode: mode,
         })
+    }
+
+    /// Returns the [`GuardParseMode`] associated with this definition.
+    pub fn guard_parse_mode(&self) -> GuardParseMode {
+        self.guard_parse_mode
+    }
+
+    /// Returns the persisted `guard_syntax` version for this definition.
+    pub fn guard_syntax(&self) -> u8 {
+        self.guard_parse_mode.to_guard_syntax()
     }
 
     /// Looks up a transition for the given state and event.
@@ -258,6 +314,11 @@ impl MachineDefinition {
         self.transitions
             .get(&(state.clone(), event.to_string()))
             .map(|(to, guard)| (to, guard.as_ref()))
+    }
+
+    /// Returns true if guards of this machine fail closed on missing fields.
+    pub fn strict_guards(&self) -> bool {
+        self.raw.strict_guards
     }
 
     /// Returns true if the given state is valid for this machine.
@@ -340,6 +401,26 @@ mod tests {
             .get_transition(&State::from("shipped"), "REFUND")
             .unwrap();
         assert_eq!(to.as_str(), "refunded");
+    }
+
+    #[test]
+    fn test_strict_guards_flag() {
+        let def = MachineDefinition::from_json("order", 1, &sample_definition()).unwrap();
+        assert!(!def.strict_guards());
+        // The flag is not serialized when false: the stored form and checksum of
+        // existing definitions do not change.
+        assert!(def.to_json().get("strict_guards").is_none());
+
+        let mut json = sample_definition();
+        json["strict_guards"] = serde_json::json!(true);
+        let strict = MachineDefinition::from_json("order", 1, &json).unwrap();
+        assert!(strict.strict_guards());
+        assert_eq!(strict.to_json()["strict_guards"], true);
+        assert_ne!(strict.checksum, def.checksum);
+
+        json["strict_guards"] = serde_json::json!(false);
+        let explicit_false = MachineDefinition::from_json("order", 1, &json).unwrap();
+        assert_eq!(explicit_false.checksum, def.checksum);
     }
 
     #[test]
