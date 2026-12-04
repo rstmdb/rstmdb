@@ -277,9 +277,9 @@ Once the primary has compacted its WAL, seeding from a backup is the only way to
 
 ## Compaction and replicas
 
-The primary tracks the WAL position each connected replica has acknowledged, including replicas still catching up. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging, or that reconnects right away, resumes where it was.
+The primary tracks the WAL position each connected replica has acknowledged, including replicas still catching up. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging keeps its place.
 
-Only connected replicas are protected. A replica that is down while the primary compacts past its position cannot resume from it: the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section).
+Only connected replicas are protected. The primary stops holding segments for a replica as soon as its connection ends, and holds them again only once it reconnects. If a compaction pass runs in between and deletes the replica's position, the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section), even if it reconnects quickly. One exception: a replica that was fully caught up, whose position is exactly the last entry compaction deleted, is still accepted, because `wal/compaction_marker.json` on the primary records that entry.
 
 Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments.
 
