@@ -105,8 +105,13 @@ impl std::fmt::Display for ProcessError {
 struct HeldRecord {
     sequence: u64,
     offset: u64,
-    /// The record's entry as JSON, compared against the resent entry.
-    entry: serde_json::Value,
+    /// The record's raw WAL payload: exactly `serde_json::to_vec` of the
+    /// entry as first received. Compared byte-for-byte against `to_vec` of the
+    /// resent entry, which parses from the same wire bytes. Comparing parsed
+    /// values instead would put the held side through one extra text
+    /// round-trip, and serde_json (without `float_roundtrip`) can change a
+    /// float on re-parse: a false mismatch would halt a healthy replica.
+    payload: Vec<u8>,
 }
 
 /// Replica-side client that connects to the primary and applies streamed entries.
@@ -469,8 +474,8 @@ impl ReplicaClient {
             match q.front() {
                 None => None,
                 Some(h) => {
-                    let matches = serde_json::to_value(&entry)
-                        .map(|v| v == h.entry)
+                    let matches = serde_json::to_vec(&entry)
+                        .map(|bytes| bytes == h.payload)
                         .unwrap_or(false);
                     if matches {
                         q.pop_front()
@@ -716,7 +721,7 @@ fn initial_position(engine: &StateMachineEngine) -> Resume {
         );
         return Resume::default();
     }
-    let records = match wal.read_from(WalOffset::from_u64(cursor.local_offset), None) {
+    let records = match wal.read_payloads_from(WalOffset::from_u64(cursor.local_offset), None) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(
@@ -741,28 +746,15 @@ fn initial_position(engine: &StateMachineEngine) -> Resume {
             return Resume::default();
         }
     }
-    let mut skip = VecDeque::new();
-    for (seq, off, entry) in records {
-        if off.as_u64() <= cursor.local_offset {
-            continue;
-        }
-        match serde_json::to_value(&entry) {
-            Ok(entry) => skip.push_back(HeldRecord {
-                sequence: seq,
-                offset: off.as_u64(),
-                entry,
-            }),
-            Err(e) => {
-                tracing::warn!(
-                    "Cannot encode local WAL record seq={} after replica cursor, \
-                     resuming by sequence: {}",
-                    seq,
-                    e
-                );
-                return Resume::default();
-            }
-        }
-    }
+    let skip: VecDeque<HeldRecord> = records
+        .into_iter()
+        .filter(|(_, off, _)| off.as_u64() > cursor.local_offset)
+        .map(|(seq, off, payload)| HeldRecord {
+            sequence: seq,
+            offset: off.as_u64(),
+            payload: payload.to_vec(),
+        })
+        .collect();
     tracing::info!(
         "Resuming from replica cursor: primary_offset={}, local_sequence={}, \
          local_offset={}, entries to skip={}",
@@ -1183,6 +1175,76 @@ mod tests {
         }
         assert_eq!(last_local(&engine), before);
         assert_eq!(c.last_applied_primary_offset(), entries[3].0);
+    }
+
+    /// Floats whose value changes across one extra JSON text round-trip
+    /// (serde_json without `float_roundtrip` parses inexactly). The held
+    /// record was re-read from the replica's WAL (one more round-trip than
+    /// the resent entry), so comparing parsed values would falsely mismatch
+    /// and halt a healthy replica on every restart.
+    #[test]
+    fn float_that_drifts_on_reparse_does_not_halt() {
+        // Drifts on every round-trip (1.0715660391465826e-75 settles before the
+        // replica sees it, after the primary WAL and the wire).
+        let x = 7.296_267_179_458_751e-246_f64;
+        let pdir = TempDir::new().unwrap();
+        let primary = StateMachineEngine::new(
+            WalConfig::new(pdir.path()).with_fsync_policy(FsyncPolicy::Never),
+        )
+        .unwrap();
+        let def = json!({
+            "states": ["a", "b"],
+            "initial": "a",
+            "transitions": [{"from": "a", "event": "GO", "to": "b"}]
+        });
+        primary.put_machine("m", 1, &def).unwrap();
+        for i in 0..3 {
+            primary
+                .create_instance(&format!("f-{i}"), "m", 1, json!({ "x": x, "i": i }), None)
+                .unwrap();
+        }
+        // What the replica receives: the primary's WAL entry, sent as JSON
+        // text and parsed (identically on first receipt and on resend).
+        let entries: Vec<(u64, WalEntry)> = primary
+            .wal()
+            .read_from(WalOffset::new(0, 0), None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, off, e)| {
+                let wire = serde_json::to_vec(&e).unwrap();
+                (off.as_u64(), serde_json::from_slice(&wire).unwrap())
+            })
+            .collect();
+        // Precondition: one extra text round-trip changes this entry's value.
+        let reparsed: WalEntry =
+            serde_json::from_slice(&serde_json::to_vec(&entries[1].1).unwrap()).unwrap();
+        assert_ne!(
+            serde_json::to_value(&entries[1].1).unwrap(),
+            serde_json::to_value(&reparsed).unwrap(),
+            "test value must drift across a JSON round-trip"
+        );
+
+        let dir = TempDir::new().unwrap();
+        {
+            let engine = replica_engine(dir.path());
+            let c = client(engine);
+            let (off, e) = entries[0].clone();
+            c.process_replicated_entry(off, e, 0).unwrap();
+            c.persist_cursor();
+            for (off, e) in entries.iter().skip(1).cloned() {
+                c.process_replicated_entry(off, e, 0).unwrap();
+            }
+            // crash: no persist
+        }
+        let c = client(replica_engine(dir.path()));
+        assert_eq!(c.pending_skip(), 3);
+        for (off, e) in entries.iter().skip(1).cloned() {
+            assert_eq!(
+                c.process_replicated_entry(off, e, 0).unwrap(),
+                EntryOutcome::Skipped
+            );
+        }
+        assert_eq!(c.halted(), None);
     }
 
     /// The skipped entry must match the held local record, not just occupy

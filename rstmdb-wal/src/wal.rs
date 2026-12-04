@@ -490,6 +490,19 @@ impl Wal {
         from: WalOffset,
         limit: Option<usize>,
     ) -> Result<Vec<(u64, WalOffset, WalEntry)>, WalError> {
+        self.read_payloads_from(from, limit)?
+            .into_iter()
+            .map(|(seq, offset, payload)| Ok((seq, offset, serde_json::from_slice(&payload)?)))
+            .collect()
+    }
+
+    /// Like [`Self::read_from`] but returns each record's raw payload (the
+    /// exact JSON bytes `append` wrote) instead of decoding it.
+    pub fn read_payloads_from(
+        &self,
+        from: WalOffset,
+        limit: Option<usize>,
+    ) -> Result<Vec<(u64, WalOffset, Bytes)>, WalError> {
         let segments = self.segments.read();
         let mut results = Vec::new();
         let mut remaining = limit.unwrap_or(usize::MAX);
@@ -515,8 +528,7 @@ impl Wal {
                 }
 
                 bytes_read += record.disk_size() as u64;
-                let entry: WalEntry = serde_json::from_slice(&record.payload)?;
-                results.push((record.header.sequence, wal_offset, entry));
+                results.push((record.header.sequence, wal_offset, record.payload));
 
                 remaining -= 1;
                 if remaining == 0 {
@@ -734,6 +746,33 @@ mod tests {
         WalConfig::new(dir)
             .with_segment_size(4096) // Small segments for testing
             .with_fsync_policy(FsyncPolicy::EveryWrite)
+    }
+
+    #[test]
+    fn read_payloads_from_returns_appended_bytes() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        let mut appended = Vec::new();
+        for i in 0..3 {
+            let entry = WalEntry::CreateInstance {
+                instance_id: format!("i-{i}"),
+                machine: "order".to_string(),
+                version: 1,
+                initial_state: "created".to_string(),
+                initial_ctx: serde_json::json!({ "x": 7.296_267_179_458_751e-246_f64 }),
+                idempotency_key: None,
+            };
+            let (seq, off) = wal.append(&entry).unwrap();
+            appended.push((seq, off, serde_json::to_vec(&entry).unwrap()));
+        }
+        let raw = wal.read_payloads_from(appended[1].1, None).unwrap();
+        assert_eq!(raw.len(), 2);
+        for ((seq, off, payload), (eseq, eoff, ebytes)) in raw.iter().zip(&appended[1..]) {
+            assert_eq!((seq, off), (eseq, eoff));
+            assert_eq!(payload.as_ref(), ebytes.as_slice());
+        }
+        // read_from decodes the same records.
+        assert_eq!(wal.read_from(appended[1].1, None).unwrap().len(), 2);
     }
 
     #[test]
