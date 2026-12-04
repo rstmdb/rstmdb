@@ -198,8 +198,9 @@ pub struct StateMachineEngine {
     /// Whether to allow re-creating deleted instances with the same ID.
     allow_instance_recreate: bool,
 
-    /// Offset of the last FlushAll marker found in the WAL at recovery.
-    last_flush_offset: Option<u64>,
+    /// Offset of the last FlushAll marker: found in the WAL at recovery, or
+    /// written by `flush_all` since.
+    last_flush_offset: RwLock<Option<u64>>,
 }
 
 impl StateMachineEngine {
@@ -261,10 +262,11 @@ impl StateMachineEngine {
             write_gate: RwLock::new(()),
             allow_instance_recreate: true,
             max_idempotency_keys: options.max_idempotency_keys,
-            last_flush_offset: None,
+            last_flush_offset: RwLock::new(None),
         };
 
-        engine.last_flush_offset = engine.restore(recovery)?;
+        let flush_offset = engine.restore(recovery)?;
+        *engine.last_flush_offset.get_mut() = flush_offset;
 
         Ok(engine)
     }
@@ -1260,6 +1262,7 @@ impl StateMachineEngine {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let (_, offset) = self.wal.append(&WalEntry::FlushAll { timestamp })?;
+        *self.last_flush_offset.write() = Some(offset.as_u64());
 
         // The marker is in the WAL now and recovery will honour it, so memory
         // follows it even if the fsync below fails.
@@ -1356,10 +1359,22 @@ impl StateMachineEngine {
     // WAL Access
     // =========================================================================
 
-    /// Offset of the last FLUSH_ALL marker seen during recovery. Snapshot
-    /// store state older than it is stale and should be discarded.
+    /// Offset of the last FLUSH_ALL marker, whether found during recovery or
+    /// written by [`Self::flush_all`] since. Snapshot store state at or before
+    /// it is stale and should be discarded.
     pub fn last_flush_offset(&self) -> Option<u64> {
-        self.last_flush_offset
+        *self.last_flush_offset.read()
+    }
+
+    /// WAL head once every in-flight mutation has finished updating memory.
+    ///
+    /// Mutations hold the write gate shared from WAL append to memory update,
+    /// so taking it exclusively here means every entry before the returned
+    /// head is already visible in memory (machine definitions, instances).
+    /// Snapshot passes use it as the point their persisted state reflects.
+    pub fn quiesced_wal_head(&self) -> Option<u64> {
+        let _write = self.write_gate.write();
+        self.wal.latest_offset().map(|o| o.as_u64())
     }
 
     /// Returns a reference to the WAL.
@@ -3993,6 +4008,17 @@ mod tests {
         assert!(engine.get_instance("old").is_err());
         assert!(engine.get_machine("order", 1).is_err());
         assert_eq!(engine.last_flush_offset(), Some(flushed.wal_offset));
+    }
+
+    #[test]
+    fn test_flush_all_updates_last_flush_offset_at_runtime() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.last_flush_offset(), None);
+        let first = engine.flush_all().unwrap();
+        assert_eq!(engine.last_flush_offset(), Some(first.wal_offset));
+        let second = engine.flush_all().unwrap();
+        assert!(second.wal_offset > first.wal_offset);
+        assert_eq!(engine.last_flush_offset(), Some(second.wal_offset));
     }
 
     #[test]

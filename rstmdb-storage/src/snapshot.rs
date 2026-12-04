@@ -405,6 +405,18 @@ impl SnapshotStore {
             .unwrap_or_default())
     }
 
+    /// WAL head recorded in machines.json, or None if there is no file.
+    ///
+    /// A file that cannot be read reports offset 0 (the oldest possible),
+    /// so callers deciding whether it predates a FLUSH_ALL treat it as stale
+    /// rather than trusting it.
+    pub fn machines_wal_offset(&self) -> Option<u64> {
+        match self.read_machines_file() {
+            Ok(file) => file.map(|f| f.wal_offset),
+            Err(_) => Some(0),
+        }
+    }
+
     fn read_machines_file(&self) -> Result<Option<MachinesFile>, StorageError> {
         let path = self.dir.join(MACHINES_FILE);
         if !path.exists() {
