@@ -416,6 +416,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     let sweeper_handle = if retention_secs > 0 {
         tracing::info!("  Tombstone retention: {}s", retention_secs);
+        if !config.storage.allow_instance_recreate {
+            tracing::warn!(
+                "storage.tombstone_retention_secs={} with allow_instance_recreate=false: \
+                 deleted instance IDs can be re-created once their tombstone is purged",
+                retention_secs
+            );
+        }
         let sweeper = Arc::new(sweeper);
         let shutdown_rx = server.subscribe_shutdown();
         Some(tokio::spawn(sweeper.run(shutdown_rx)))

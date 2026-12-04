@@ -1,10 +1,10 @@
 //! Periodic purge of expired tombstones (soft-deleted instances).
 //!
 //! Every node runs a [`TombstoneSweeper`]: it drops tombstones older than
-//! the effective `storage.tombstone_retention_secs` from memory. On a primary or standalone
-//! node it also deletes snapshot files for instances the engine no longer
-//! holds, so a later compaction pass can release the WAL segments behind them
-//! and a restart does not bring the tombstone back.
+//! the effective `storage.tombstone_retention_secs` from memory. On a
+//! primary or standalone node it also deletes snapshot files for instances
+//! the engine no longer holds, so a later compaction pass can release the
+//! WAL segments behind them and a restart does not bring the tombstone back.
 
 use crate::metrics::Metrics;
 use rstmdb_core::StateMachineEngine;
@@ -80,18 +80,22 @@ impl TombstoneSweeper {
         // Any snapshot for an instance the engine no longer holds is stale:
         // the tombstone was just purged, or an earlier pass purged it and
         // failed to delete the file, or a FLUSH_ALL cleared the engine.
+        // One batched delete keeps a mass expiry to a single index write
+        // while the compaction gate is held.
         let mut snapshots_removed = 0;
         if let Some(store) = &self.store {
-            for meta in store.list_snapshots() {
-                if self.engine.contains_instance(&meta.instance_id) {
-                    continue;
-                }
-                match store.delete_snapshot(&meta.snapshot_id) {
-                    Ok(()) => snapshots_removed += 1,
+            let orphans: Vec<String> = store
+                .list_snapshots()
+                .into_iter()
+                .filter(|meta| !self.engine.contains_instance(&meta.instance_id))
+                .map(|meta| meta.snapshot_id)
+                .collect();
+            if !orphans.is_empty() {
+                match store.delete_snapshots(&orphans) {
+                    Ok(removed) => snapshots_removed = removed,
                     Err(e) => tracing::warn!(
-                        "Tombstone sweep: failed to delete snapshot {} of {}: {}",
-                        meta.snapshot_id,
-                        meta.instance_id,
+                        "Tombstone sweep: failed to delete {} stale snapshots (retried next sweep): {}",
+                        orphans.len(),
                         e
                     ),
                 }
@@ -394,5 +398,43 @@ mod tests {
             }
         );
         assert!(!engine.contains_instance("a"));
+    }
+
+    #[test]
+    fn sweep_removes_many_orphans_in_one_batch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Arc::new(StateMachineEngine::new(small_wal(tmp.path())).unwrap());
+        let store = open_store(tmp.path());
+        engine.put_machine("m", 1, &machine()).unwrap();
+        for i in 0..50 {
+            let id = format!("t{i}");
+            engine
+                .create_instance(&id, "m", 1, json!({}), None)
+                .unwrap();
+            engine.delete_instance(&id, None).unwrap();
+        }
+        engine
+            .create_instance("live", "m", 1, json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert_eq!(store.snapshot_count(), 51);
+
+        let result = sweeper(&engine, &store, 1).sweep_once(rstmdb_core::now_ms() + 1001);
+        assert_eq!(
+            result,
+            SweepResult {
+                purged: 50,
+                snapshots_removed: 50
+            }
+        );
+        assert_eq!(store.snapshot_count(), 1);
+        assert!(store.get_snapshot_meta("live").is_some());
+
+        drop(engine);
+        drop(store);
+        let store = open_store(tmp.path());
+        let state = store.load_recovery_state().unwrap();
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].instance_id, "live");
     }
 }

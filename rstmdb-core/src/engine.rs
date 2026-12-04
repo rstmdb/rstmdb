@@ -5638,6 +5638,10 @@ mod tests {
 
     #[test]
     fn purge_skips_recreated_instance() {
+        // The re-create happens before the purge scan, so this only covers the
+        // recheck of a live instance. Safety in the scan->recheck window comes
+        // from the exclusive write_gate (every writer holds it shared), not
+        // from this test: do not weaken the gate on the strength of it.
         let (_dir, engine) = tombstone_engine(true);
         engine
             .create_instance("a", "order", 1, json!({}), None)

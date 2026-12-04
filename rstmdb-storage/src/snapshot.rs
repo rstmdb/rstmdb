@@ -5,7 +5,7 @@ use parking_lot::{Mutex, RwLock};
 use rstmdb_core::instance::InstanceSnapshot;
 use rstmdb_core::{MachineRecord, RecoveryState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -298,22 +298,46 @@ impl SnapshotStore {
         self.index.read().values().cloned().collect()
     }
 
-    /// Deletes a snapshot.
+    /// Deletes a snapshot. See [`SnapshotStore::delete_snapshots`].
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<(), StorageError> {
+        self.delete_snapshots(std::slice::from_ref(&snapshot_id.to_string()))
+            .map(|_| ())
+    }
+
+    /// Deletes a batch of snapshots with a single index write. Returns how
+    /// many index entries were removed; unknown ids are ignored.
+    ///
+    /// The index is written first, so a crash (or a failed index write) never
+    /// leaves the index pointing at a missing file: on failure the in-memory
+    /// entries are restored and the error returned; after the index write a
+    /// leftover `.snap` file is only garbage.
+    pub fn delete_snapshots(&self, snapshot_ids: &[String]) -> Result<usize, StorageError> {
         let _guard = self.write_lock.lock();
-        let snapshot_path = self.snapshot_path(snapshot_id);
-        if snapshot_path.exists() {
-            fs::remove_file(&snapshot_path)?;
-        }
-
-        // Update index
-        {
+        let ids: HashSet<&str> = snapshot_ids.iter().map(String::as_str).collect();
+        let removed: Vec<(String, SnapshotMeta)> = {
             let mut index = self.index.write();
-            index.retain(|_, meta| meta.snapshot_id != snapshot_id);
+            let keys: Vec<String> = index
+                .iter()
+                .filter(|(_, meta)| ids.contains(meta.snapshot_id.as_str()))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| index.remove_entry(&key))
+                .collect()
+        };
+        if !removed.is_empty() {
+            if let Err(e) = self.save_index() {
+                self.index.write().extend(removed);
+                return Err(e);
+            }
         }
-        self.save_index()?;
-
-        Ok(())
+        // Remove every requested file, indexed or not: an unindexed one is
+        // garbage from an earlier interrupted delete.
+        for id in &ids {
+            remove_if_exists(&self.snapshot_path(id))?;
+        }
+        sync_dir(&self.dir);
+        Ok(removed.len())
     }
 
     /// Removes every snapshot and machines.json (FLUSH_ALL).
@@ -782,5 +806,107 @@ mod tests {
         assert_eq!(without.len(), 2);
         assert!(without.contains(&"i-2".to_string()));
         assert!(without.contains(&"i-3".to_string()));
+    }
+
+    fn snapshot_n(store: &SnapshotStore, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let instance =
+                    Instance::new(format!("i-{i}"), "order", 1, "s", json!({}), i as u64);
+                let id = format!("snap-{i}");
+                store
+                    .create_snapshot(&InstanceSnapshot::from_instance(&instance, id.clone()))
+                    .unwrap();
+                id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delete_snapshots_writes_index_before_removing_files() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 10);
+
+        let removed = store.delete_snapshots(&ids[..7]).unwrap();
+        assert_eq!(removed, 7);
+        assert_eq!(store.snapshot_count(), 3);
+        for id in &ids[..7] {
+            assert!(!dir.path().join(format!("{id}.snap")).exists());
+        }
+        // Unknown and already-deleted ids are ignored.
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 0);
+        assert_eq!(store.delete_snapshots(&["nope".to_string()]).unwrap(), 0);
+        drop(store);
+
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        let mut left: Vec<String> = state
+            .snapshots
+            .iter()
+            .map(|s| s.snapshot_id.clone())
+            .collect();
+        left.sort();
+        assert_eq!(left, ids[7..].to_vec());
+    }
+
+    #[test]
+    fn delete_snapshot_delegates_to_batch() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 2);
+        store.delete_snapshot(&ids[0]).unwrap();
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+        assert!(!dir.path().join(format!("{}.snap", ids[0])).exists());
+    }
+
+    #[test]
+    fn leftover_snap_file_not_in_index_is_harmless() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 2);
+        // A crash after the index write but before file removal leaves the
+        // file behind with no index entry.
+        let orphan = dir.path().join(format!("{}.snap", ids[0]));
+        let bytes = fs::read(&orphan).unwrap();
+        store.delete_snapshots(&ids[..1]).unwrap();
+        fs::write(&orphan, bytes).unwrap();
+        drop(store);
+
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].snapshot_id, ids[1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_snapshots_restores_index_when_index_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 3);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged users (e.g. root in CI containers) ignore permissions.
+        let enforced = File::create(dir.path().join("probe")).is_err();
+        let result = store.delete_snapshots(&ids[..2]);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return;
+        }
+
+        assert!(result.is_err());
+        assert_eq!(store.snapshot_count(), 3);
+        for id in &ids {
+            assert!(dir.path().join(format!("{id}.snap")).exists());
+        }
+        // Retried later, the delete goes through.
+        assert_eq!(store.delete_snapshots(&ids[..2]).unwrap(), 2);
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
     }
 }
