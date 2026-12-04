@@ -490,10 +490,9 @@ impl Wal {
         from: WalOffset,
         limit: Option<usize>,
     ) -> Result<Vec<(u64, WalOffset, WalEntry)>, WalError> {
-        self.read_payloads_from(from, limit)?
-            .into_iter()
-            .map(|(seq, offset, payload)| Ok((seq, offset, serde_json::from_slice(&payload)?)))
-            .collect()
+        self.read_records_with(from, limit, |seq, offset, payload| {
+            Ok((seq, offset, serde_json::from_slice(&payload)?))
+        })
     }
 
     /// Like [`Self::read_from`] but returns each record's raw payload (the
@@ -503,6 +502,20 @@ impl Wal {
         from: WalOffset,
         limit: Option<usize>,
     ) -> Result<Vec<(u64, WalOffset, Bytes)>, WalError> {
+        self.read_records_with(from, limit, |seq, offset, payload| {
+            Ok((seq, offset, payload))
+        })
+    }
+
+    /// Walks records from `from` and maps each one as it is read, so a decoding
+    /// caller never holds every raw payload in memory at once. I/O statistics
+    /// are only updated when the whole read succeeds.
+    fn read_records_with<T>(
+        &self,
+        from: WalOffset,
+        limit: Option<usize>,
+        mut map: impl FnMut(u64, WalOffset, Bytes) -> Result<T, WalError>,
+    ) -> Result<Vec<T>, WalError> {
         let segments = self.segments.read();
         let mut results = Vec::new();
         let mut remaining = limit.unwrap_or(usize::MAX);
@@ -528,7 +541,7 @@ impl Wal {
                 }
 
                 bytes_read += record.disk_size() as u64;
-                results.push((record.header.sequence, wal_offset, record.payload));
+                results.push(map(record.header.sequence, wal_offset, record.payload)?);
 
                 remaining -= 1;
                 if remaining == 0 {
@@ -773,6 +786,37 @@ mod tests {
         }
         // read_from decodes the same records.
         assert_eq!(wal.read_from(appended[1].1, None).unwrap().len(), 2);
+    }
+
+    /// `read_from` keeps its pre-existing accounting: a record that fails to
+    /// decode returns the error without counting the read in `stats()`.
+    #[test]
+    fn read_from_decode_error_does_not_bump_stats() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        let (_, first) = wal.append(&small_entry(0)).unwrap();
+        {
+            let mut current = wal.current_segment.lock();
+            let seg = current.as_mut().unwrap();
+            seg.append(&WalRecord::new(
+                crate::entry::WalEntryType::ApplyEvent,
+                2,
+                Bytes::from_static(b"not json"),
+            ))
+            .unwrap();
+            seg.sync().unwrap();
+        }
+        let before = wal.stats();
+        assert!(matches!(wal.read_from(first, None), Err(WalError::Json(_))));
+        let after = wal.stats();
+        assert_eq!(after.reads, before.reads);
+        assert_eq!(after.bytes_read, before.bytes_read);
+
+        // The raw-payload reader does not decode, so it succeeds and counts.
+        let raw = wal.read_payloads_from(first, None).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[1].2.as_ref(), b"not json");
+        assert_eq!(wal.stats().reads, before.reads + 1);
     }
 
     #[test]
