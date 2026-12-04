@@ -554,6 +554,9 @@ impl StateMachineEngine {
             WalEntry::DeleteInstance { instance_id, .. } => {
                 if let Some(instance_lock) = self.instances.get(&instance_id) {
                     let mut instance = instance_lock.write();
+                    if !instance.is_deleted() {
+                        instance.deleted_at = Some(crate::instance::now_ms());
+                    }
                     instance.instance_state = crate::instance::InstanceState::Deleted;
                     instance.last_wal_offset = offset;
                 }
@@ -2491,6 +2494,30 @@ mod tests {
             .with_segment_size(4096)
             .with_fsync_policy(FsyncPolicy::EveryWrite);
         StateMachineEngine::new(config).unwrap()
+    }
+
+    #[test]
+    fn replayed_delete_sets_deleted_at() {
+        let (dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("i-1", None).unwrap();
+        drop(engine);
+
+        let before = crate::instance::now_ms();
+        let engine = reopen(&dir);
+        let tombstone = engine
+            .instances_for_snapshot()
+            .into_iter()
+            .map(|(i, _)| i)
+            .find(|i| i.id == "i-1")
+            .expect("tombstone present");
+        assert!(tombstone.is_deleted());
+        assert!(tombstone.deleted_at.unwrap() >= before);
     }
 
     #[test]

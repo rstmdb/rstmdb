@@ -56,6 +56,18 @@ pub struct Instance {
     /// Canonical request fingerprint paired with `create_idempotency_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_request_hash: Option<String>,
+
+    /// When the instance was soft-deleted (Unix millis); `None` while active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+}
+
+/// Current time as Unix milliseconds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 impl Instance {
@@ -80,10 +92,7 @@ impl Instance {
         initial_ctx: Value,
         wal_offset: u64,
     ) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now = now_ms();
 
         Self {
             id: id.into(),
@@ -98,6 +107,7 @@ impl Instance {
             updated_at: now,
             create_idempotency_key: None,
             create_request_hash: None,
+            deleted_at: None,
         }
     }
 
@@ -113,10 +123,7 @@ impl Instance {
         self.ctx = new_ctx;
         self.last_event_id = event_id;
         self.last_wal_offset = wal_offset;
-        self.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        self.updated_at = now_ms();
     }
 
     /// Marks the instance as deleted.
@@ -137,10 +144,9 @@ impl Instance {
     pub fn soft_delete(&mut self, wal_offset: u64) {
         self.instance_state = InstanceState::Deleted;
         self.last_wal_offset = wal_offset;
-        self.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now = now_ms();
+        self.updated_at = now;
+        self.deleted_at = Some(now);
     }
 
     /// Returns true if the instance is active.
@@ -222,6 +228,10 @@ pub struct InstanceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_request_hash: Option<String>,
 
+    /// When the instance was soft-deleted (Unix millis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+
     /// Cached APPLY_EVENT results for this instance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub idempotency: Vec<IdempotencyRecord>,
@@ -238,14 +248,12 @@ impl InstanceSnapshot {
             state: instance.state.clone(),
             ctx: instance.ctx.clone(),
             wal_offset: instance.last_wal_offset,
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64,
+            created_at: now_ms(),
             deleted: instance.is_deleted(),
             last_event_id: instance.last_event_id.clone(),
             create_idempotency_key: instance.create_idempotency_key.clone(),
             create_request_hash: instance.create_request_hash.clone(),
+            deleted_at: instance.deleted_at,
             idempotency: Vec::new(),
         }
     }
@@ -275,6 +283,11 @@ impl InstanceSnapshot {
             updated_at: self.created_at,
             create_idempotency_key: self.create_idempotency_key.clone(),
             create_request_hash: self.create_request_hash.clone(),
+            deleted_at: if self.deleted {
+                Some(self.deleted_at.unwrap_or(self.created_at))
+            } else {
+                None
+            },
         }
     }
 }
@@ -283,6 +296,42 @@ impl InstanceSnapshot {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn soft_delete_sets_deleted_at() {
+        let mut i = Instance::new("i", "m", 1, "s", json!({}), 0);
+        assert_eq!(i.deleted_at, None);
+        let before = now_ms();
+        i.soft_delete(5);
+        assert!(i.deleted_at.unwrap() >= before);
+    }
+
+    #[test]
+    fn deleted_at_survives_snapshot_round_trip() {
+        let mut i = Instance::new("i", "m", 1, "s", json!({}), 0);
+        i.soft_delete(5);
+        let snap = InstanceSnapshot::from_instance(&i, "s1");
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: InstanceSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.to_instance().deleted_at, i.deleted_at);
+    }
+
+    #[test]
+    fn old_tombstone_snapshot_uses_created_at() {
+        // Snapshot JSON written before this change: deleted=true, no deleted_at.
+        let raw = r#"{"snapshot_id":"s","instance_id":"i","machine":"m","version":1,
+            "state":"s","ctx":{},"wal_offset":7,"created_at":1000,"deleted":true}"#;
+        let snap: InstanceSnapshot = serde_json::from_str(raw).unwrap();
+        assert_eq!(snap.to_instance().deleted_at, Some(1000));
+    }
+
+    #[test]
+    fn live_snapshot_has_no_deleted_at() {
+        let i = Instance::new("i", "m", 1, "s", json!({}), 0);
+        let snap = InstanceSnapshot::from_instance(&i, "s1");
+        assert_eq!(snap.to_instance().deleted_at, None);
+        assert!(!serde_json::to_string(&snap).unwrap().contains("deleted_at"));
+    }
 
     #[test]
     fn test_instance_creation() {
