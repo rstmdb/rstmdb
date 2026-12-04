@@ -82,6 +82,33 @@ enum EntryOutcome {
     Applied,
 }
 
+/// Why [`ReplicaClient::process_replicated_entry`] did not consume an entry.
+#[derive(Debug)]
+enum ProcessError {
+    /// Local apply failed; the entry is not held. Reconnect and retry.
+    Apply(CoreError),
+    /// The client is halted; replication must not continue.
+    Halted(String),
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProcessError::Apply(e) => write!(f, "{}", e),
+            ProcessError::Halted(r) => write!(f, "replication halted: {}", r),
+        }
+    }
+}
+
+/// A local WAL record held past the persisted cursor, awaiting the primary's
+/// resend of the same entry.
+struct HeldRecord {
+    sequence: u64,
+    offset: u64,
+    /// The record's entry as JSON, compared against the resent entry.
+    entry: serde_json::Value,
+}
+
 /// Replica-side client that connects to the primary and applies streamed entries.
 pub struct ReplicaClient {
     config: ReplicationConfig,
@@ -110,7 +137,9 @@ pub struct ReplicaClient {
     /// next `pending_skip.len()` new entries are exactly these records: they
     /// are skipped, not re-applied. Counted from actual records, never from
     /// sequence arithmetic: a failed append can burn a sequence number.
-    pending_skip: parking_lot::Mutex<VecDeque<(u64, u64)>>,
+    pending_skip: parking_lot::Mutex<VecDeque<HeldRecord>>,
+    /// Set when replication must stop for good (see [`Self::halted`]).
+    halted: parking_lot::Mutex<Option<String>>,
     /// Local WAL record `(sequence, offset)` holding the entry at
     /// `last_applied_primary_offset`: the local half of the cursor.
     cursor_local_sequence: AtomicU64,
@@ -173,6 +202,7 @@ impl ReplicaClient {
             primary_latest_write_ts_ms: Arc::new(AtomicU64::new(0)),
             reconnect_attempts: Arc::new(AtomicU32::new(0)),
             pending_skip: parking_lot::Mutex::new(resume.skip),
+            halted: parking_lot::Mutex::new(None),
             cursor_local_sequence: AtomicU64::new(resume.local_sequence),
             cursor_local_offset: AtomicU64::new(resume.local_offset),
             persist_every_entries: DEFAULT_PERSIST_EVERY_ENTRIES,
@@ -196,9 +226,22 @@ impl ReplicaClient {
     /// Runs the replication client loop with automatic reconnection.
     pub async fn run(&self, mut shutdown: tokio::sync::broadcast::Receiver<()>) {
         loop {
+            if let Some(reason) = self.halted() {
+                tracing::error!(
+                    "Replication halted, not reconnecting until restart: {}",
+                    reason
+                );
+                let _ = shutdown.recv().await;
+                self.persist_cursor();
+                tracing::info!("Replica client shutting down");
+                return;
+            }
             tokio::select! {
                 _ = self.connect_and_stream() => {
                     self.persist_cursor();
+                    if self.halted().is_some() {
+                        continue;
+                    }
                     let attempts = self.reconnect_attempts.fetch_add(1, Ordering::AcqRel) + 1;
                     let delay = backoff_with_jitter(
                         self.config.reconnect_delay(),
@@ -328,7 +371,10 @@ impl ReplicaClient {
                                 };
                                 Self::send_message(&mut stream, &ack).await?;
                             }
-                            Err(e) => {
+                            Err(ProcessError::Halted(reason)) => {
+                                return Err(reason.into());
+                            }
+                            Err(ProcessError::Apply(e)) => {
                                 // A failed apply means this entry is NOT durable
                                 // locally. We must not skip it and carry on: the
                                 // next successful apply would fetch_max our
@@ -391,7 +437,10 @@ impl ReplicaClient {
         offset: u64,
         entry: WalEntry,
         timestamp_ms: u64,
-    ) -> Result<EntryOutcome, CoreError> {
+    ) -> Result<EntryOutcome, ProcessError> {
+        if let Some(reason) = self.halted() {
+            return Err(ProcessError::Halted(reason));
+        }
         // Idempotency: if we've already applied this primary offset, skip.
         // Catch-up and live streaming can legitimately overlap (primary
         // catchup reads the whole WAL while the live tailer also fans out from
@@ -407,15 +456,46 @@ impl ReplicaClient {
             return Ok(EntryOutcome::Duplicate);
         }
 
-        // Resuming from a lagging cursor: the local WAL already holds the next
-        // `pending_skip` entries after the cursor's offset. Advance past them
-        // without re-applying.
-        let held = if offset > already_applied {
-            self.pending_skip.lock().pop_front()
-        } else {
-            None
+        // Resuming from a lagging cursor: the local WAL already holds records
+        // past the cursor. Every entry reaching this point is new (the dedupe
+        // above passed), and the primary resends in offset order, so the next
+        // entry should be the oldest held record. That 1:1 mapping breaks if
+        // the WAL holds a record the primary never sent once (an orphan left
+        // by a failed replay and retried), so verify the content: skip only
+        // an exact match, and halt on a mismatch rather than drop or
+        // duplicate an entry.
+        let held = {
+            let mut q = self.pending_skip.lock();
+            match q.front() {
+                None => None,
+                Some(h) => {
+                    let matches = serde_json::to_value(&entry)
+                        .map(|v| v == h.entry)
+                        .unwrap_or(false);
+                    if matches {
+                        q.pop_front()
+                    } else {
+                        let reason = format!(
+                            "local WAL diverges from primary: primary entry at offset {} \
+                             does not match local record seq={} offset={} held past the \
+                             replication cursor",
+                            offset, h.sequence, h.offset
+                        );
+                        q.clear();
+                        drop(q);
+                        tracing::error!("{}; halting replication", reason);
+                        self.halt(reason.clone());
+                        return Err(ProcessError::Halted(reason));
+                    }
+                }
+            }
         };
-        if let Some((local_seq, local_offset)) = held {
+        if let Some(HeldRecord {
+            sequence: local_seq,
+            offset: local_offset,
+            ..
+        }) = held
+        {
             self.cursor_local_sequence
                 .store(local_seq, Ordering::Release);
             self.cursor_local_offset
@@ -436,7 +516,10 @@ impl ReplicaClient {
 
         // Apply the entry, passing the primary's offset so the replica's
         // in-memory state reflects primary offsets.
-        let (local_seq, local_offset) = self.engine.apply_replicated_entry(offset, entry)?;
+        let (local_seq, local_offset) = self
+            .engine
+            .apply_replicated_entry(offset, entry)
+            .map_err(ProcessError::Apply)?;
         self.last_applied_sequence
             .store(local_seq, Ordering::Release);
         self.cursor_local_sequence
@@ -511,6 +594,20 @@ impl ReplicaClient {
         };
         if let Err(e) = cursor.store(self.engine.wal().dir()) {
             tracing::warn!("Failed to persist replica cursor: {}", e);
+        }
+    }
+
+    /// Why replication stopped for good, if it did (local WAL diverged from
+    /// the primary). A halted client applies nothing and stops reconnecting.
+    pub fn halted(&self) -> Option<String> {
+        self.halted.lock().clone()
+    }
+
+    /// Enters the halted state (the first reason wins).
+    fn halt(&self, reason: String) {
+        let mut h = self.halted.lock();
+        if h.is_none() {
+            *h = Some(reason);
         }
     }
 
@@ -590,7 +687,7 @@ struct Resume {
     local_sequence: u64,
     local_offset: u64,
     /// Local records held past the cursor, to skip when the primary resends.
-    skip: VecDeque<(u64, u64)>,
+    skip: VecDeque<HeldRecord>,
 }
 
 /// Resume position from the persisted cursor. Any doubt about the cursor
@@ -644,11 +741,28 @@ fn initial_position(engine: &StateMachineEngine) -> Resume {
             return Resume::default();
         }
     }
-    let skip: VecDeque<(u64, u64)> = records
-        .iter()
-        .filter(|(_, off, _)| off.as_u64() > cursor.local_offset)
-        .map(|(seq, off, _)| (*seq, off.as_u64()))
-        .collect();
+    let mut skip = VecDeque::new();
+    for (seq, off, entry) in records {
+        if off.as_u64() <= cursor.local_offset {
+            continue;
+        }
+        match serde_json::to_value(&entry) {
+            Ok(entry) => skip.push_back(HeldRecord {
+                sequence: seq,
+                offset: off.as_u64(),
+                entry,
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    "Cannot encode local WAL record seq={} after replica cursor, \
+                     resuming by sequence: {}",
+                    seq,
+                    e
+                );
+                return Resume::default();
+            }
+        }
+    }
     tracing::info!(
         "Resuming from replica cursor: primary_offset={}, local_sequence={}, \
          local_offset={}, entries to skip={}",
@@ -1011,6 +1125,108 @@ mod tests {
         );
         assert_eq!(c.last_applied_primary_offset(), entries[9].0);
         assert_eq!(engine.get_all_instances().len(), 9, "no entry dropped");
+    }
+
+    /// Orphan record: a replicated entry was appended but its replay failed,
+    /// so the client retried it in-process and the local WAL holds it twice.
+    /// After a crash the held records no longer map 1:1 onto the primary's
+    /// resend. The replica must halt on the mismatch, never skip a primary
+    /// entry it does not hold.
+    ///
+    /// Replay is lenient for every entry type, so the orphan is constructed
+    /// directly: a raw WAL append with no replay leaves exactly the on-disk
+    /// state of "append succeeded, replay failed".
+    #[test]
+    fn orphan_record_after_retry_and_crash_halts_instead_of_dropping() {
+        let (_p, entries) = primary_entries(9); // 10 entries
+        let dir = TempDir::new().unwrap();
+        {
+            let engine = replica_engine(dir.path());
+            let c = client(engine.clone());
+            for (off, e) in entries.iter().take(3).cloned() {
+                c.process_replicated_entry(off, e, 0).unwrap();
+            }
+            c.persist_cursor(); // cursor at entry 3
+                                // Entry 4: append succeeded, replay failed (orphan, atomics not
+                                // advanced) ...
+            engine.wal().append(&entries[3].1).unwrap();
+            // ... so the primary resends it and the retry applies it again.
+            for (off, e) in entries.iter().skip(3).take(2).cloned() {
+                assert_eq!(
+                    c.process_replicated_entry(off, e, 0).unwrap(),
+                    EntryOutcome::Applied
+                );
+            }
+            assert_eq!(last_local(&engine), 6); // e1 e2 e3 | e4 e4 e5
+                                                // crash: no persist
+        }
+        let engine = replica_engine(dir.path());
+        let c = client(engine.clone());
+        assert_eq!(c.pending_skip(), 3);
+        assert_eq!(c.halted(), None);
+
+        let (off, e) = entries[3].clone();
+        assert_eq!(
+            c.process_replicated_entry(off, e, 0).unwrap(),
+            EntryOutcome::Skipped
+        );
+        // Entry 5 meets the second copy of entry 4: divergence, not a skip.
+        let (off5, e) = entries[4].clone();
+        assert!(c.process_replicated_entry(off5, e, 0).is_err());
+        let reason = c.halted().expect("replica must halt on divergence");
+        assert!(reason.contains(&off5.to_string()), "reason: {reason}");
+        assert_eq!(c.pending_skip(), 0);
+        // Halted: nothing more is applied, and the position does not move.
+        let before = last_local(&engine);
+        for (off, e) in entries.iter().skip(5).cloned() {
+            assert!(c.process_replicated_entry(off, e, 0).is_err());
+        }
+        assert_eq!(last_local(&engine), before);
+        assert_eq!(c.last_applied_primary_offset(), entries[3].0);
+    }
+
+    /// The skipped entry must match the held local record, not just occupy
+    /// its slot in the resend order.
+    #[test]
+    fn skip_with_mismatched_content_halts() {
+        let (_p, entries) = primary_entries(5);
+        let dir = TempDir::new().unwrap();
+        {
+            let engine = replica_engine(dir.path());
+            let c = client(engine.clone());
+            for (off, e) in entries.iter().take(2).cloned() {
+                c.process_replicated_entry(off, e, 0).unwrap();
+            }
+            c.persist_cursor();
+            // The local WAL holds entry 4 where the primary will send entry 3.
+            let (off, e) = entries[3].clone();
+            c.process_replicated_entry(off, e, 0).unwrap();
+        }
+        let c = client(replica_engine(dir.path()));
+        assert_eq!(c.pending_skip(), 1);
+        let (off, e) = entries[2].clone();
+        assert!(c.process_replicated_entry(off, e, 0).is_err());
+        assert!(c.halted().is_some());
+    }
+
+    /// A halted client stops reconnecting and only waits for shutdown.
+    #[tokio::test]
+    async fn halted_client_does_not_reconnect() {
+        let dir = TempDir::new().unwrap();
+        let c = Arc::new(client(replica_engine(dir.path())));
+        c.halt("test divergence".to_string());
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let runner = c.clone();
+        let handle = tokio::spawn(async move { runner.run(rx).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!handle.is_finished(), "run must wait for shutdown");
+        assert_eq!(c.reconnect_attempts.load(Ordering::Acquire), 0);
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.halted().as_deref(), Some("test divergence"));
     }
 
     #[test]

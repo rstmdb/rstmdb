@@ -295,7 +295,7 @@ async fn no_cursor_replica_catches_up_by_sequence() {
         .push(spawn_replica_on(addr, dir.path(), None).await);
     converge_exactly(&cluster).await;
     stop_replica(&mut cluster).await;
-    let _ = std::fs::remove_file(ReplicationCursor::path(dir.path()));
+    std::fs::remove_file(ReplicationCursor::path(dir.path())).unwrap();
 
     write_more(&cluster.primary, "b", 20);
     cluster
