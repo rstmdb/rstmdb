@@ -234,8 +234,10 @@ pub struct StorageConfig {
     /// Maximum idempotency keys kept per instance (0 = unlimited).
     pub max_idempotency_keys_per_instance: usize,
     /// Seconds a soft-deleted instance (tombstone) is kept before the
-    /// periodic sweep purges it (0 = keep forever).
-    pub tombstone_retention_secs: u64,
+    /// periodic sweep purges it (0 = keep forever). When unset, the
+    /// effective value depends on `allow_instance_recreate`; see
+    /// [`StorageConfig::effective_tombstone_retention_secs`].
+    pub tombstone_retention_secs: Option<u64>,
 }
 
 /// Fsync policy for WAL writes.
@@ -262,12 +264,30 @@ impl Default for StorageConfig {
             allow_instance_recreate: true,
             allow_flush_all: false,
             max_idempotency_keys_per_instance: 1000,
-            tombstone_retention_secs: 86400,
+            tombstone_retention_secs: None,
         }
     }
 }
 
+/// Default tombstone retention when re-creation is allowed (24 h).
+pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 86400;
+
 impl StorageConfig {
+    /// Tombstone retention the server actually uses, in seconds (0 = forever).
+    ///
+    /// An explicit `tombstone_retention_secs` always wins. When it is unset,
+    /// retention is 24 h if `allow_instance_recreate` is true, and forever
+    /// otherwise: purging a tombstone frees its id for a new CREATE, which
+    /// would break the "never reuse an id" guarantee that disabling
+    /// re-creation asks for.
+    pub fn effective_tombstone_retention_secs(&self) -> u64 {
+        match self.tombstone_retention_secs {
+            Some(secs) => secs,
+            None if self.allow_instance_recreate => DEFAULT_TOMBSTONE_RETENTION_SECS,
+            None => 0,
+        }
+    }
+
     fn apply_env_overrides(&mut self) {
         self.apply_overrides_from(|key| std::env::var(key).ok());
     }
@@ -315,7 +335,7 @@ impl StorageConfig {
 
         if let Some(secs) = get("RSTMDB_TOMBSTONE_RETENTION_SECS") {
             if let Ok(n) = secs.parse() {
-                self.tombstone_retention_secs = n;
+                self.tombstone_retention_secs = Some(n);
             }
         }
 
@@ -1074,8 +1094,41 @@ mod tests {
 
     #[test]
     fn test_tombstone_retention_default() {
-        assert_eq!(StorageConfig::default().tombstone_retention_secs, 86400);
-        assert_eq!(Config::default().storage.tombstone_retention_secs, 86400);
+        assert_eq!(StorageConfig::default().tombstone_retention_secs, None);
+        assert_eq!(Config::default().storage.tombstone_retention_secs, None);
+        assert_eq!(
+            Config::default()
+                .storage
+                .effective_tombstone_retention_secs(),
+            86400
+        );
+    }
+
+    #[test]
+    fn test_tombstone_retention_unset_follows_recreate_flag() {
+        let mut storage = StorageConfig {
+            allow_instance_recreate: true,
+            ..StorageConfig::default()
+        };
+        assert_eq!(storage.effective_tombstone_retention_secs(), 86400);
+
+        // Re-creation disabled: keep tombstones forever so ids are never reused.
+        storage.allow_instance_recreate = false;
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
+    }
+
+    #[test]
+    fn test_tombstone_retention_explicit_value_wins() {
+        let mut storage = StorageConfig {
+            allow_instance_recreate: false,
+            tombstone_retention_secs: Some(3600),
+            ..StorageConfig::default()
+        };
+        assert_eq!(storage.effective_tombstone_retention_secs(), 3600);
+
+        storage.allow_instance_recreate = true;
+        storage.tombstone_retention_secs = Some(0);
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
     }
 
     #[test]
@@ -1086,20 +1139,45 @@ mod tests {
 
         let mut storage = StorageConfig::default();
         storage.apply_overrides_from(env("0"));
-        assert_eq!(storage.tombstone_retention_secs, 0);
+        assert_eq!(storage.tombstone_retention_secs, Some(0));
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
+
+        // An explicit env value wins even with re-creation disabled.
+        let mut storage = StorageConfig {
+            allow_instance_recreate: false,
+            ..StorageConfig::default()
+        };
+        storage.apply_overrides_from(env("7200"));
+        assert_eq!(storage.tombstone_retention_secs, Some(7200));
+        assert_eq!(storage.effective_tombstone_retention_secs(), 7200);
 
         let mut storage = StorageConfig::default();
         storage.apply_overrides_from(env("not-a-number"));
-        assert_eq!(storage.tombstone_retention_secs, 86400);
+        assert_eq!(storage.tombstone_retention_secs, None);
+        assert_eq!(storage.effective_tombstone_retention_secs(), 86400);
     }
 
     #[test]
     fn test_tombstone_retention_from_yaml() {
         let cfg: Config =
             serde_norway::from_str("storage: { tombstone_retention_secs: 3600 }\n").unwrap();
-        assert_eq!(cfg.storage.tombstone_retention_secs, 3600);
+        assert_eq!(cfg.storage.tombstone_retention_secs, Some(3600));
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 3600);
+
         let cfg: Config = serde_norway::from_str("storage:\n  data_dir: ./d\n").unwrap();
-        assert_eq!(cfg.storage.tombstone_retention_secs, 86400);
+        assert_eq!(cfg.storage.tombstone_retention_secs, None);
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 86400);
+
+        let cfg: Config =
+            serde_norway::from_str("storage:\n  allow_instance_recreate: false\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, None);
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 0);
+
+        let cfg: Config = serde_norway::from_str(
+            "storage:\n  allow_instance_recreate: false\n  tombstone_retention_secs: 3600\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 3600);
     }
 
     #[test]

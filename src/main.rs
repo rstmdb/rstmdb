@@ -406,7 +406,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Tombstone retention sweep runs on every node. Replicas only purge
     // memory: snapshot files are the primary's, as with compaction.
-    let retention_secs = config.storage.tombstone_retention_secs;
+    let retention_secs = config.storage.effective_tombstone_retention_secs();
     let mut sweeper = rstmdb_server::TombstoneSweeper::new(engine.clone(), retention_secs);
     if !config.replication.is_replica() {
         sweeper = sweeper.with_snapshot_store(sweeper_store, compaction_gate.clone());
@@ -419,6 +419,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let sweeper = Arc::new(sweeper);
         let shutdown_rx = server.subscribe_shutdown();
         Some(tokio::spawn(sweeper.run(shutdown_rx)))
+    } else if config.storage.tombstone_retention_secs.is_none() {
+        tracing::info!("  Tombstone retention: forever (allow_instance_recreate=false)");
+        None
     } else {
         tracing::info!("  Tombstone retention: forever");
         None

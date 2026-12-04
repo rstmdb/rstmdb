@@ -1,7 +1,7 @@
 //! Periodic purge of expired tombstones (soft-deleted instances).
 //!
 //! Every node runs a [`TombstoneSweeper`]: it drops tombstones older than
-//! `storage.tombstone_retention_secs` from memory. On a primary or standalone
+//! the effective `storage.tombstone_retention_secs` from memory. On a primary or standalone
 //! node it also deletes snapshot files for instances the engine no longer
 //! holds, so a later compaction pass can release the WAL segments behind them
 //! and a restart does not bring the tombstone back.
