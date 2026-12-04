@@ -64,8 +64,10 @@ COPY rstmdb-client/ rstmdb-client/
 COPY rstmdb-backup/ rstmdb-backup/
 COPY rstmdb-cli/ rstmdb-cli/
 
-# Build the server and CLI
-RUN cargo build --release --locked -p rstmdb -p rstmdb-cli && \
+# Build the server and CLI. No --locked here: removing rstmdb-bench from the
+# workspace above makes cargo prune its entries from Cargo.lock. Every other
+# package keeps the version pinned in the lockfile.
+RUN cargo build --release -p rstmdb -p rstmdb-cli && \
     strip target/release/rstmdb target/release/rstmdb-cli
 
 # ============================================================================
