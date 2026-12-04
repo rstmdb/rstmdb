@@ -145,6 +145,8 @@ pub struct ReplicaClient {
     pending_skip: parking_lot::Mutex<VecDeque<HeldRecord>>,
     /// Set when replication must stop for good (see [`Self::halted`]).
     halted: parking_lot::Mutex<Option<String>>,
+    /// Receives the halt reason so `/health` and metrics can report it.
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     /// Local WAL record `(sequence, offset)` holding the entry at
     /// `last_applied_primary_offset`: the local half of the cursor.
     cursor_local_sequence: AtomicU64,
@@ -208,6 +210,7 @@ impl ReplicaClient {
             reconnect_attempts: Arc::new(AtomicU32::new(0)),
             pending_skip: parking_lot::Mutex::new(resume.skip),
             halted: parking_lot::Mutex::new(None),
+            metrics: None,
             cursor_local_sequence: AtomicU64::new(resume.local_sequence),
             cursor_local_offset: AtomicU64::new(resume.local_offset),
             persist_every_entries: DEFAULT_PERSIST_EVERY_ENTRIES,
@@ -217,6 +220,12 @@ impl ReplicaClient {
                 last: Instant::now(),
             }),
         })
+    }
+
+    /// Attaches a metrics handle that is told when replication halts.
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Sets the cursor persist cadence: after `every_entries` consumed entries
@@ -318,9 +327,24 @@ impl ReplicaClient {
                 ok,
                 primary_sequence,
                 error,
-                ..
+                code,
             } => {
                 if !ok {
+                    if code.as_deref() == Some(super::protocol::SYNC_CODE_OFFSET_TOO_OLD) {
+                        let reason = format!(
+                            "{}: {}",
+                            super::protocol::SYNC_CODE_OFFSET_TOO_OLD,
+                            error.unwrap_or_default()
+                        );
+                        tracing::error!(
+                            "Replica is behind the primary's compacted WAL history and must be \
+                             rebuilt (restore a primary backup into the data dir, or wipe it and \
+                             re-seed): {}",
+                            reason
+                        );
+                        self.halt(reason);
+                        return Ok(());
+                    }
                     return Err(format!(
                         "primary rejected connection: {}",
                         error.unwrap_or_default()
@@ -612,6 +636,9 @@ impl ReplicaClient {
     fn halt(&self, reason: String) {
         let mut h = self.halted.lock();
         if h.is_none() {
+            if let Some(m) = &self.metrics {
+                m.set_replication_error(Some(reason.clone()));
+            }
             *h = Some(reason);
         }
     }

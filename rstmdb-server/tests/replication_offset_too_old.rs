@@ -348,7 +348,53 @@ async fn no_cursor_replica_rejected_when_history_compacted() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(replica.client.halted().is_some());
     assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
+    replica.stop().await;
+
+    cluster.shutdown();
+}
+
+#[tokio::test]
+async fn replica_halts_on_offset_too_old() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    std::fs::remove_file(ReplicationCursor::path(dir.path())).unwrap();
+
+    write_more(&cluster.primary, "d", 300);
+    compact(&cluster.primary);
+
+    let replica = spawn_replica_on(addr, dir.path(), None).await;
+    let start = Instant::now();
+    while replica.client.halted().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "replica never halted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reason = replica.client.halted().unwrap();
+    assert!(reason.contains("OFFSET_TOO_OLD"), "reason: {reason}");
+    let err = replica.metrics.check_health().unwrap_err();
+    assert!(err.contains("OFFSET_TOO_OLD"), "health: {err}");
+    assert!(String::from_utf8(replica.metrics.encode())
+        .unwrap()
+        .contains("rstmdb_replication_halted 1"));
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.primary.manager.connected_replica_count(), 0);
+    assert!(replica.client.halted().is_some());
     replica.stop().await;
 
     cluster.shutdown();

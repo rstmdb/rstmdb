@@ -301,7 +301,8 @@ impl Cluster {
             primary_addr.to_string(),
             opts.auth_token,
         )
-        .unwrap();
+        .unwrap()
+        .with_metrics(metrics.clone());
         if let Some((every_entries, every)) = opts.cursor_persist {
             client = client.with_cursor_persist(every_entries, every);
         }

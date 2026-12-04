@@ -273,6 +273,25 @@ The replica deduplicates using `last_applied_primary_offset` so overlap between 
 Catching up a replica from an empty WAL involves sending the entire primary WAL over the network. For large WALs, consider seeding the replica's `storage.data_dir` from a recent primary snapshot + WAL copy, then starting replication. Once connected, only the delta streams.
 :::
 
+## Replica fell behind compacted history
+
+The primary compacts its WAL, so a replica that was disconnected for long enough may ask for history that no longer exists. The primary then refuses the connection with the code `OFFSET_TOO_OLD`. This only happens to a replica that was disconnected while the primary compacted, or to a brand-new replica that connects after compaction has removed the start of the log.
+
+The replica does not retry in a loop. It logs an error, stops replicating, and reports itself unhealthy until it is rebuilt:
+
+- `/health` and `/healthz` return `503` with the body `replication halted: <reason>`. If the WAL check also fails, the WAL error is reported first.
+- The `rstmdb_replication_halted` gauge is `1` (it is `0` while replication runs).
+
+The same halt applies if the replica detects that its local WAL has diverged from the primary's. Any other handshake failure, such as a bad auth token, still retries with backoff.
+
+To recover:
+
+1. Stop the replica.
+2. Restore a fresh primary backup into the replica's `storage.data_dir`, or wipe the directory so the replica re-seeds from the primary.
+3. Start the replica.
+
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL. Do not copy it, or a data directory that contains it, from one replica to another.
+
 ## Observability
 
 ### Metrics
@@ -287,6 +306,7 @@ Catching up a replica from an empty WAL involves sending the entire primary WAL 
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}`       | GaugeVec | primary    |
 | `rstmdb_replication_lag_entries`                                   | Gauge    | replica    |
 | `rstmdb_replication_lag_seconds`                                   | Gauge    | replica    |
+| `rstmdb_replication_halted`                                        | Gauge    | replica    |
 
 Useful alerts:
 
@@ -296,6 +316,9 @@ rstmdb_replication_lag_seconds > 30
 
 # Primary lost all replicas
 rstmdb_replication_connected_replicas == 0
+
+# Replica halted and needs a rebuild
+rstmdb_replication_halted == 1
 
 # Slow-replica thrash — disconnects per minute
 rate(rstmdb_replication_slow_replica_disconnects_total[1m]) > 0
