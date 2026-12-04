@@ -301,6 +301,8 @@ Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from 
 
 If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
 
+The primary applies the same check to a replica with no cursor file: if the replica's last sequence is greater than the primary's last sequence, the primary refuses it with `CURSOR_AHEAD_OF_PRIMARY`, because streaming only entries newer than the replica's sequence would silently drop the primary's new writes. If the primary lost data (for example a crash that lost an unsynced WAL tail), restore the replica from a primary backup rather than deleting anything. Deleting the cursor file is only for a deliberate failover to a different primary.
+
 When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
 ## Observability

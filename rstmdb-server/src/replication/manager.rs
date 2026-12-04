@@ -348,6 +348,31 @@ impl ReplicationManager {
             return;
         }
 
+        // A replica with no cursor (offset 0) filters on its own last sequence.
+        // If that is ahead of ours (we lost our tail, or the replica belongs to
+        // another history), it would silently drop our new writes as
+        // duplicates.
+        if last_primary_offset == 0 && last_sequence > primary_sequence {
+            tracing::warn!(
+                "Rejecting replica {}: its last sequence {} is ahead of this primary's {}",
+                replica_id,
+                last_sequence,
+                primary_sequence
+            );
+            let resp = ReplicationMessage::ReplicateSyncResponse {
+                ok: false,
+                primary_sequence,
+                error: Some(format!(
+                    "replica last sequence {} is ahead of this primary's last sequence {}; \
+                     the replica has data this primary does not (restore it from a primary backup)",
+                    last_sequence, primary_sequence
+                )),
+                code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
+            };
+            let _ = Self::send_message(&mut stream, &resp).await;
+            return;
+        }
+
         // Refuse a start position whose history compaction already deleted.
         // Streaming from the earliest remaining segment instead would leave the
         // replica silently missing data (#28).
