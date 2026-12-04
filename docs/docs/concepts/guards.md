@@ -81,6 +81,38 @@ ctx.enabled          // True if enabled is truthy
 }
 ```
 
+### Escapes in String Literals
+
+String literals in guards use JSON escape rules: `\"`, `\\`, `\n`, `\t`,
+`\uXXXX` and so on are decoded before comparison, and an invalid escape such
+as `\d` is rejected with `INVALID_GUARD` at `PUT_MACHINE` time. Remember that
+the guard itself is a JSON string, so each backslash is escaped twice in the
+request body:
+
+```json
+{
+  "guard": "ctx.path == \"C:\\\\dir\""
+}
+```
+
+This compares `ctx.path` with `C:\dir`.
+
+#### Definitions Registered Before This Change
+
+Earlier versions compared the raw characters between the quotes, so `"a\nb"`
+matched a backslash followed by `n`, and `"C:\dir"` was accepted. Every stored
+definition records which rules it was registered under, and definitions
+registered before the upgrade keep the old meaning on restart, compaction
+recovery and replicas. To get the new behaviour for such a machine, register a
+new version.
+
+Sending an unchanged pre-upgrade definition again for the same version (for
+example on application startup) succeeds as before and keeps the old meaning.
+
+Upgrade every node before relying on escapes in new definitions: an older
+replica ignores the recorded rules and would compare the raw characters after a
+failover.
+
 ### Boolean Check
 
 ```json

@@ -74,13 +74,15 @@ pub enum GuardParseMode {
 impl GuardParseMode {
     /// Maps a persisted `guard_syntax` field to its [`GuardParseMode`].
     ///
-    /// `0` (or an omitted field in pre-upgrade records) maps to [`GuardParseMode::Legacy`];
-    /// any non-zero value maps to [`GuardParseMode::Strict`].
-    pub const fn from_guard_syntax(guard_syntax: u8) -> Self {
-        if guard_syntax == rstmdb_wal::GUARD_SYNTAX_LEGACY {
-            Self::Legacy
-        } else {
-            Self::Strict
+    /// `0` (or an omitted field in pre-upgrade records) maps to [`GuardParseMode::Legacy`]
+    /// and `1` to [`GuardParseMode::Strict`]. Any other value was written by a newer
+    /// server whose guard syntax this binary does not know, so it returns `None`
+    /// instead of guessing.
+    pub const fn from_guard_syntax(guard_syntax: u8) -> Option<Self> {
+        match guard_syntax {
+            rstmdb_wal::GUARD_SYNTAX_LEGACY => Some(Self::Legacy),
+            rstmdb_wal::GUARD_SYNTAX_STRICT => Some(Self::Strict),
+            _ => None,
         }
     }
 
