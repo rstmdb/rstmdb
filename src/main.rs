@@ -247,7 +247,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Recover: persisted machines + instance snapshots, then the remaining WAL.
     // Replicas keep full-WAL replay: their in-memory offsets come from the
     // primary while local WAL offsets differ, so snapshot coverage by offset
-    // is not meaningful there.
+    // is not meaningful there. A replica data dir whose snapshots cover WAL
+    // history it no longer holds is refused below, once the WAL is open.
     let recovery = if config.replication.is_replica() {
         rstmdb_core::RecoveryState::default()
     } else {
@@ -265,6 +266,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )?
         .with_allow_instance_recreate(config.storage.allow_instance_recreate),
     );
+
+    // Snapshots are ignored on replicas (see above): refuse to run on a data
+    // dir whose snapshots hold history the WAL no longer has, instead of
+    // serving silently incomplete state.
+    if config.replication.is_replica() {
+        rstmdb_server::replication::check_replica_data_dir(&snapshot_store, engine.wal())
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
 
     // A FLUSH_ALL marker newer than the snapshot store (crash before the
     // store was cleared): recovery already ignored the stale files, now

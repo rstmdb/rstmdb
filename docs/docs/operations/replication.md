@@ -272,7 +272,7 @@ The replica deduplicates using `last_applied_primary_offset` so overlap between 
 :::note
 Catching up a replica from an empty WAL involves sending the entire primary WAL over the network. For large WALs, consider seeding the replica's `storage.data_dir` from a recent primary snapshot + WAL copy, then starting replication. Once connected, only the delta streams.
 
-Once the primary has compacted its WAL, seeding from a backup is the only way to add a replica: a replica with an empty data directory asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`.
+Seeding works only while the primary's WAL still starts at its first record (sequence 1). Replicas rebuild their state from the WAL alone and do not load snapshots, so a seed whose WAL was compacted cannot be used: the replica refuses to start on it rather than silently miss the compacted history. Once the primary has compacted its WAL, a new replica cannot be added: an empty replica asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`. Snapshot-based replica startup is not supported yet.
 :::
 
 ## Replica fell behind compacted history
@@ -291,15 +291,13 @@ Because `/healthz` also returns `503` while halted, use `/health` as the readine
 
 The same halt applies if the replica detects that its local WAL has diverged from the primary's. Any other handshake failure, such as a bad auth token, still retries with backoff.
 
-To recover:
+A replica halted with `OFFSET_TOO_OLD` cannot be rebuilt once the primary has compacted the history it misses. Emptying its data directory does not help: an empty replica asks for the start of the log and is refused again. Restoring a primary backup works only if the backup's WAL still starts at sequence 1. A replica started on a data directory whose snapshots cover history its WAL no longer holds refuses to start, because replicas replay the WAL and do not load snapshots, so that history would otherwise be lost without an error. Until snapshot-based replica startup is supported, keep replicas connected so the primary does not compact past them, and alert on `rstmdb_replication_halted`.
 
-1. Stop the replica.
-2. Restore a recent primary backup (snapshots + WAL) into the replica's `storage.data_dir`. Emptying the directory does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
-3. Start the replica.
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another. Backups never include it.
 
-Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
+If the cursor file exists but cannot be read, is corrupt, or names a record the local WAL does not hold, the replica halts at startup the same way instead of falling back to the less precise sequence check. This means its data directory was altered, for example a WAL restored or replaced without the matching cursor. Rebuild the replica, or, once you have confirmed the WAL is the replica's own, stop it, delete `wal/replication_cursor.json` and start it again to resume by sequence.
 
-If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
+If a replica's cursor points at or past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
 
 When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
@@ -393,4 +391,4 @@ See the [roadmap](../roadmap) for the planned failover work (Phase 2 hooks, Phas
 - [Configuration](../configuration) — full configuration reference
 - [Monitoring](./monitoring) — Prometheus metrics, Grafana dashboards
 - [Security](./security) — authentication and TLS setup
-- [Backup & Recovery](./backup-recovery) — snapshot-based seeding for new replicas
+- [Backup & Recovery](./backup-recovery): backups and restores; a backup seeds a replica only while its WAL starts at sequence 1
