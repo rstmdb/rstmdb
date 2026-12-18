@@ -393,6 +393,7 @@ async fn spawn_controllable_replica(addr: SocketAddr) -> ReplicaControl {
         auth_token: None,
         last_sequence: 0,
         last_primary_offset: 0,
+        persisted_offset: None,
     };
     stream
         .write_all(&Encoder::encode_raw(&auth.to_bytes().unwrap()))
@@ -463,6 +464,7 @@ async fn send_ack<W: AsyncWriteExt + Unpin>(
     let ack = ReplicationMessage::ReplicateAck {
         sequence,
         applied_offset,
+        persisted_offset: None,
     };
     wr.write_all(&Encoder::encode_raw(&ack.to_bytes().unwrap()))
         .await

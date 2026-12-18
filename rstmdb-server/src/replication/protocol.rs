@@ -29,6 +29,13 @@ pub enum ReplicationMessage {
         /// Defaults to 0 for old replicas (falls back to sequence filtering).
         #[serde(default)]
         last_primary_offset: u64,
+        /// Primary offset in the replica's persisted cursor: where it would
+        /// resume after a crash (0 without a cursor). Can be behind
+        /// `last_primary_offset`, which is in memory. The primary's
+        /// compaction floor follows this, not the ACKs. Optional and
+        /// additive: old replicas omit it, old primaries ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persisted_offset: Option<u64>,
     },
 
     /// Primary → Replica: confirms auth, reports current primary sequence.
@@ -66,6 +73,10 @@ pub enum ReplicationMessage {
         /// sequence); such acks can't advance the offset barrier.
         #[serde(default)]
         applied_offset: u64,
+        /// The replica's latest persisted cursor offset (see
+        /// `ReplicateAuth::persisted_offset`). Optional and additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persisted_offset: Option<u64>,
     },
 
     /// Primary → Replica: periodic heartbeat with current sequence for lag calculation.
@@ -108,6 +119,7 @@ mod tests {
             auth_token: Some("test-token".to_string()),
             last_sequence: 42,
             last_primary_offset: 1099511628000,
+            persisted_offset: Some(1099511627900),
         };
         let bytes = msg.to_bytes().unwrap();
         let parsed = ReplicationMessage::from_bytes(&bytes).unwrap();
@@ -116,11 +128,27 @@ mod tests {
                 auth_token,
                 last_sequence,
                 last_primary_offset,
+                persisted_offset,
             } => {
                 assert_eq!(last_primary_offset, 1099511628000);
                 assert_eq!(auth_token, Some("test-token".to_string()));
                 assert_eq!(last_sequence, 42);
+                assert_eq!(persisted_offset, Some(1099511627900));
             }
+            _ => panic!("unexpected message type"),
+        }
+    }
+
+    /// An older replica's handshake has no `persisted_offset`: it decodes as
+    /// `None`, and the primary keeps the ACK-based floor for it.
+    #[test]
+    fn test_replicate_auth_backward_compat_no_persisted_offset() {
+        let json = r#"{ "type": "replicate_auth", "auth_token": null,
+                        "last_sequence": 3, "last_primary_offset": 10 }"#;
+        match ReplicationMessage::from_bytes(json.as_bytes()).unwrap() {
+            ReplicationMessage::ReplicateAuth {
+                persisted_offset, ..
+            } => assert_eq!(persisted_offset, None),
             _ => panic!("unexpected message type"),
         }
     }
@@ -188,6 +216,7 @@ mod tests {
         let msg = ReplicationMessage::ReplicateAck {
             sequence: 99,
             applied_offset: 1099511628123,
+            persisted_offset: Some(1099511628000),
         };
         let bytes = msg.to_bytes().unwrap();
         let parsed = ReplicationMessage::from_bytes(&bytes).unwrap();
@@ -195,9 +224,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 99);
                 assert_eq!(applied_offset, 1099511628123);
+                assert_eq!(persisted_offset, Some(1099511628000));
             }
             _ => panic!("unexpected message type"),
         }
@@ -212,9 +243,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 7);
                 assert_eq!(applied_offset, 0);
+                assert_eq!(persisted_offset, None);
             }
             _ => panic!("unexpected message type"),
         }

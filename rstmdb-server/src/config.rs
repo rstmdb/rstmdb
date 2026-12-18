@@ -574,12 +574,17 @@ pub struct ReplicationConfig {
     pub tls_ca_path: Option<PathBuf>,
     /// Skip TLS verification (insecure — for development only).
     pub tls_insecure: bool,
-    /// Primary only: how long (seconds) a disconnected replica's last acked
-    /// position keeps holding back WAL compaction, so a brief disconnect
-    /// (network blip, restart) does not cost it its segments. 0 releases the
-    /// position as soon as the connection ends.
+    /// Primary only: how long (seconds) a disconnected replica's position
+    /// keeps holding back WAL compaction, so a brief disconnect (network blip,
+    /// restart) does not cost it its segments. 0 releases the position as soon
+    /// as the connection ends. A replica the primary drops for not reading
+    /// (eviction, write timeout) is released at once. At most
+    /// [`MAX_DISCONNECT_RETENTION_SECS`].
     pub disconnect_retention_secs: u64,
 }
+
+/// Upper bound for `replication.disconnect_retention_secs`: 7 days.
+pub const MAX_DISCONNECT_RETENTION_SECS: u64 = 7 * 24 * 3600;
 
 impl Default for ReplicationConfig {
     fn default() -> Self {
@@ -809,6 +814,12 @@ impl ReplicationConfig {
             return Err(ConfigError::ValidationError(
                 "sync replication mode requires sync_replicas > 0".to_string(),
             ));
+        }
+        if self.disconnect_retention_secs > MAX_DISCONNECT_RETENTION_SECS {
+            return Err(ConfigError::ValidationError(format!(
+                "replication.disconnect_retention_secs is {}; the maximum is {} (7 days)",
+                self.disconnect_retention_secs, MAX_DISCONNECT_RETENTION_SECS
+            )));
         }
         Ok(())
     }
@@ -1068,5 +1079,19 @@ mod tests {
         let yaml = serde_norway::to_string(&config).unwrap();
         let parsed: Config = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(parsed.network.bind_addr, config.network.bind_addr);
+    }
+
+    #[test]
+    fn test_disconnect_retention_is_capped() {
+        let mut replication = ReplicationConfig {
+            disconnect_retention_secs: MAX_DISCONNECT_RETENTION_SECS,
+            ..Default::default()
+        };
+        assert!(replication.validate().is_ok());
+        replication.disconnect_retention_secs = MAX_DISCONNECT_RETENTION_SECS + 1;
+        let err = replication.validate().unwrap_err().to_string();
+        assert!(err.contains("disconnect_retention_secs"), "{err}");
+        replication.disconnect_retention_secs = u64::MAX;
+        assert!(replication.validate().is_err());
     }
 }

@@ -123,7 +123,8 @@ replication:
   reconnect_max_delay_secs: 60
   lag_check_interval_secs: 10
 
-  # Primary: keep a disconnected replica's position from compaction (seconds)
+  # Primary: keep a disconnected replica's position from compaction (seconds,
+  # at most 604800; not applied to replicas the primary drops for not reading)
   disconnect_retention_secs: 300
 
   # TLS (replica → primary)

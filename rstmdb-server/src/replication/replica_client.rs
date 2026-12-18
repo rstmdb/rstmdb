@@ -151,6 +151,11 @@ pub struct ReplicaClient {
     /// `last_applied_primary_offset`: the local half of the cursor.
     cursor_local_sequence: AtomicU64,
     cursor_local_offset: AtomicU64,
+    /// Primary offset in the last cursor successfully stored on disk (0 when
+    /// none): where this replica would resume after a crash. Reported to the
+    /// primary in the handshake and every ACK, so its compaction floor keeps
+    /// the history a crash restart needs, not only what was ACKed.
+    persisted_primary_offset: AtomicU64,
     /// Persist the cursor after this many applied entries...
     persist_every_entries: u64,
     /// ...or once this much time has passed since the last persist.
@@ -213,6 +218,8 @@ impl ReplicaClient {
             metrics: None,
             cursor_local_sequence: AtomicU64::new(resume.local_sequence),
             cursor_local_offset: AtomicU64::new(resume.local_offset),
+            // The cursor resumed from is the one on disk.
+            persisted_primary_offset: AtomicU64::new(resume.primary_offset),
             persist_every_entries: DEFAULT_PERSIST_EVERY_ENTRIES,
             persist_every: DEFAULT_PERSIST_EVERY,
             persist_state: parking_lot::Mutex::new(PersistState {
@@ -304,6 +311,7 @@ impl ReplicaClient {
             auth_token: self.auth_token.clone(),
             last_sequence: last_seq,
             last_primary_offset,
+            persisted_offset: Some(self.persisted_primary_offset.load(Ordering::Acquire)),
         };
         Self::send_message(&mut stream, &auth_msg).await?;
 
@@ -408,6 +416,9 @@ impl ReplicaClient {
                                 let ack = ReplicationMessage::ReplicateAck {
                                     sequence,
                                     applied_offset: offset,
+                                    persisted_offset: Some(
+                                        self.persisted_primary_offset.load(Ordering::Acquire),
+                                    ),
                                 };
                                 Self::send_message(&mut stream, &ack).await?;
                             }
@@ -458,7 +469,22 @@ impl ReplicaClient {
                         }
                         // Let an idle replica's cursor catch up with the time
                         // cadence even when no further entries arrive.
+                        let reported = self.persisted_primary_offset.load(Ordering::Acquire);
                         self.maybe_persist_cursor();
+                        let persisted = self.persisted_primary_offset.load(Ordering::Acquire);
+                        if persisted > reported {
+                            // Report it: the primary's compaction floor
+                            // follows the persisted cursor, and an idle
+                            // replica sends no other ACK. Zero sequence and
+                            // offset leave the ACK watermarks untouched
+                            // (they only ever move up).
+                            let report = ReplicationMessage::ReplicateAck {
+                                sequence: 0,
+                                applied_offset: 0,
+                                persisted_offset: Some(persisted),
+                            };
+                            Self::send_message(&mut stream, &report).await?;
+                        }
                     }
 
                     _ => {
@@ -632,9 +658,18 @@ impl ReplicaClient {
             local_sequence,
             local_offset,
         };
-        if let Err(e) = cursor.store(self.engine.wal().dir()) {
-            tracing::warn!("Failed to persist replica cursor: {}", e);
+        match cursor.store(self.engine.wal().dir()) {
+            // Reported to the primary from now on (handshake and ACKs).
+            Ok(()) => self
+                .persisted_primary_offset
+                .store(primary_offset, Ordering::Release),
+            Err(e) => tracing::warn!("Failed to persist replica cursor: {}", e),
         }
+    }
+
+    /// Primary offset of the last cursor stored on disk (0 when none).
+    pub fn persisted_primary_offset(&self) -> u64 {
+        self.persisted_primary_offset.load(Ordering::Acquire)
     }
 
     /// Why replication stopped for good, if it did (local WAL diverged from

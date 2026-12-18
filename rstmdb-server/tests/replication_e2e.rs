@@ -1378,6 +1378,7 @@ async fn e2e_slow_replica_disconnect_closes_tcp_socket() {
         auth_token: None,
         last_sequence: 0,
         last_primary_offset: 0,
+        persisted_offset: None,
     };
     stream
         .write_all(&Encoder::encode_raw(&auth.to_bytes().unwrap()))

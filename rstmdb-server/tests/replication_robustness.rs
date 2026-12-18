@@ -93,6 +93,7 @@ async fn m4_segmented_handshake_is_detected_as_replication() {
         auth_token: None,
         last_sequence: 0,
         last_primary_offset: 0,
+        persisted_offset: None,
     };
     let frame = Encoder::encode_raw(&auth.to_bytes().unwrap());
     assert!(

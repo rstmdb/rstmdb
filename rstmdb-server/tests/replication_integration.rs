@@ -411,6 +411,7 @@ fn test_replication_message_framing_roundtrip() {
             auth_token: Some("secret".to_string()),
             last_sequence: 42,
             last_primary_offset: 0,
+            persisted_offset: Some(7),
         },
         ReplicationMessage::ReplicateSyncResponse {
             ok: true,
@@ -434,6 +435,7 @@ fn test_replication_message_framing_roundtrip() {
         ReplicationMessage::ReplicateAck {
             sequence: 1,
             applied_offset: 0,
+            persisted_offset: None,
         },
         ReplicationMessage::ReplicateHeartbeat {
             primary_sequence: 50,
@@ -1003,6 +1005,7 @@ fn test_replication_message_auth_no_token() {
         auth_token: None,
         last_sequence: 0,
         last_primary_offset: 0,
+        persisted_offset: None,
     };
 
     let bytes = msg.to_bytes().unwrap();
@@ -1013,6 +1016,7 @@ fn test_replication_message_auth_no_token() {
             auth_token,
             last_sequence,
             last_primary_offset,
+            ..
         } => {
             assert!(auth_token.is_none());
             assert_eq!(*last_sequence, 0);

@@ -549,6 +549,7 @@ pub async fn probe_replication_stream_from(
         auth_token,
         last_sequence,
         last_primary_offset,
+        persisted_offset: None,
     };
     stream
         .write_all(&Encoder::encode_raw(&auth.to_bytes().unwrap()))
