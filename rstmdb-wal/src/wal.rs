@@ -275,6 +275,20 @@ impl Wal {
 
     /// Rotates to a new segment with `self.current_segment` already held.
     fn rotate_segment_locked(&self, current: &mut Option<Segment>) -> Result<(), WalError> {
+        // Make the outgoing segment durable before records start landing in
+        // the next one. `sync()` only fsyncs the current segment, so without
+        // this an unsynced tail here (any policy but `every_write`) could be
+        // lost on power failure while a later `sync()` reports success, and a
+        // position recorded after that sync (the replica cursor) would point
+        // past the lost records.
+        if let Some(outgoing) = current.as_mut() {
+            if self.writes_since_sync.load(Ordering::Relaxed) > 0 {
+                outgoing.sync()?;
+                self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+                self.writes_since_sync.store(0, Ordering::Relaxed);
+            }
+        }
+
         let next_id = self
             .segments
             .read()
@@ -965,6 +979,58 @@ mod tests {
         // Verify all entries can still be read
         let entries = wal.read_from(WalOffset::new(1, 0), None).unwrap();
         assert_eq!(entries.len(), 20);
+    }
+
+    /// Under a non-`every_write` policy, a `sync()` after rotations must leave
+    /// every segment holding records durable, not only the current one: the
+    /// replica cursor is stored right after such a sync.
+    #[test]
+    fn sync_after_rotation_covers_rotated_out_segments() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(
+            WalConfig::new(dir.path())
+                .with_segment_size(256)
+                .with_fsync_policy(FsyncPolicy::Never),
+        )
+        .unwrap();
+        let mut offsets = Vec::new();
+        let mut i = 0;
+        while wal.segment_ids().len() < 3 {
+            let (_, off) = wal.append(&small_entry(i)).unwrap();
+            offsets.push(off);
+            i += 1;
+        }
+        let mut segs_with_records: Vec<u64> = offsets.iter().map(|o| o.segment_id()).collect();
+        segs_with_records.dedup();
+        assert!(segs_with_records.len() >= 3);
+        wal.sync().unwrap();
+        // Each rotation fsyncs the segment it leaves, and sync() the current
+        // one: at least one fsync per segment that holds records.
+        assert!(
+            wal.stats().fsyncs >= segs_with_records.len() as u64,
+            "{} fsync(s) for {} segments holding records: a rotated-out segment is not durable",
+            wal.stats().fsyncs,
+            segs_with_records.len()
+        );
+    }
+
+    /// The rotation fsync is skipped when nothing is pending: `every_write`
+    /// already synced each record, so rotation adds no extra fsync there.
+    #[test]
+    fn rotation_adds_no_fsync_under_every_write() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(
+            WalConfig::new(dir.path())
+                .with_segment_size(256)
+                .with_fsync_policy(FsyncPolicy::EveryWrite),
+        )
+        .unwrap();
+        let mut writes = 0u64;
+        while wal.segment_ids().len() < 3 {
+            wal.append(&small_entry(writes as usize)).unwrap();
+            writes += 1;
+        }
+        assert_eq!(wal.stats().fsyncs, writes);
     }
 
     fn small_entry(i: usize) -> WalEntry {
