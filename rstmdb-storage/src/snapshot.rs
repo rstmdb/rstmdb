@@ -225,7 +225,28 @@ impl SnapshotStore {
             let mut index = self.index.write();
             index.insert(snapshot.instance_id.clone(), meta.clone())
         };
-        self.save_index()?;
+        if let Err(e) = self.save_index() {
+            // The on-disk index still names the previous snapshot: put the
+            // in-memory index back to match it, as `clear()` does. Otherwise
+            // the instance looks covered at the new offset, and compaction
+            // would delete WAL history that recovery still needs.
+            {
+                let mut index = self.index.write();
+                match &previous {
+                    Some(prev) => {
+                        index.insert(snapshot.instance_id.clone(), prev.clone());
+                    }
+                    None => {
+                        index.remove(&snapshot.instance_id);
+                    }
+                }
+            }
+            // The new file is referenced by nothing durable.
+            if previous.as_ref().map(|p| &p.snapshot_id) != Some(&meta.snapshot_id) {
+                let _ = fs::remove_file(&snapshot_path);
+            }
+            return Err(e);
+        }
         if let Some(prev) = previous {
             if prev.snapshot_id != meta.snapshot_id {
                 let _ = fs::remove_file(self.snapshot_path(&prev.snapshot_id));
@@ -554,6 +575,40 @@ mod tests {
         }
         assert!(!dir.path().join("snap-1.snap").exists());
         assert!(dir.path().join("snap-2.snap").exists());
+    }
+
+    /// A failed index save must not leave the in-memory index ahead of disk:
+    /// compaction trusts it to decide which WAL history recovery still needs.
+    #[test]
+    fn test_failed_index_save_rolls_back_in_memory_index() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let old = Instance::new("i-1", "order", 1, "a", json!({}), 5);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&old, "snap-old"))
+            .unwrap();
+
+        // index.json can no longer be replaced (stand-in for ENOSPC or EIO).
+        let index = dir.path().join("index.json");
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("blocker"), b"x").unwrap();
+
+        let new = Instance::new("i-1", "order", 1, "b", json!({}), 50);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&new, "snap-new"))
+            .is_err());
+        let meta = store.get_snapshot_meta("i-1").unwrap();
+        assert_eq!(meta.snapshot_id, "snap-old");
+        assert_eq!(meta.wal_offset, 5);
+        assert!(!dir.path().join("snap-new.snap").exists());
+
+        let fresh = Instance::new("i-2", "order", 1, "a", json!({}), 60);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&fresh, "snap-fresh"))
+            .is_err());
+        assert!(store.get_snapshot_meta("i-2").is_none());
+        assert_eq!(store.min_wal_offset(), Some(5));
     }
 
     #[test]

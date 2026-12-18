@@ -683,27 +683,37 @@ impl Wal {
         // older record would let a cursor there skip deleted entries, while a
         // cleared marker only causes a spurious OFFSET_TOO_OLD at the boundary.
         let marker: Result<Option<u64>, ()> = {
-            let segments = self.segments.read();
+            // Clone the candidate handles and release the map lock before
+            // decoding: `read_all` can decode a whole segment, and holding the
+            // read lock meanwhile would block `rotate_segment_locked` (which
+            // takes the write lock) and so stall appends at a segment roll.
+            // `compaction_lock` keeps these segments from being deleted.
+            let candidates: Vec<(SegmentId, Arc<Mutex<Segment>>)> = {
+                let segments = self.segments.read();
+                segments_to_delete
+                    .iter()
+                    .rev()
+                    .filter_map(|id| segments.get(id).map(|seg| (*id, seg.clone())))
+                    .collect()
+            };
             let mut found = Ok(None);
-            for seg_id in segments_to_delete.iter().rev() {
-                if let Some(seg) = segments.get(seg_id) {
-                    let records = seg.lock().read_all();
-                    match records {
-                        Ok(records) => {
-                            if let Some((off, _)) = records.last() {
-                                found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
-                                seg_id,
-                                e
-                            );
-                            found = Err(());
+            for (seg_id, seg) in &candidates {
+                let records = seg.lock().read_all();
+                match records {
+                    Ok(records) => {
+                        if let Some((off, _)) = records.last() {
+                            found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
                             break;
                         }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
+                            seg_id,
+                            e
+                        );
+                        found = Err(());
+                        break;
                     }
                 }
             }
@@ -1033,6 +1043,60 @@ mod tests {
         // Verify all entries can still be read
         let entries = wal.read_from(WalOffset::new(1, 0), None).unwrap();
         assert_eq!(entries.len(), 20);
+    }
+
+    /// `compact_before` decodes candidate segments without holding the
+    /// segment map lock, so a segment roll (which takes that lock for writing)
+    /// is not blocked behind the decode. A held segment lock stands in for a
+    /// long `read_all`.
+    #[test]
+    fn compaction_marker_scan_does_not_block_rotation() {
+        use std::time::Duration;
+        let dir = TempDir::new().unwrap();
+        let wal = Arc::new(
+            Wal::open(
+                WalConfig::new(dir.path())
+                    .with_segment_size(256)
+                    .with_fsync_policy(FsyncPolicy::Never),
+            )
+            .unwrap(),
+        );
+        let mut i = 0;
+        while wal.segment_ids().len() < 3 {
+            wal.append(&small_entry(i)).unwrap();
+            i += 1;
+        }
+        let ids = wal.segment_ids();
+        // The scan visits candidates newest first: park it on ids[1].
+        let held = wal.segments.read().get(&ids[1]).unwrap().clone();
+        let guard = held.lock();
+        let compactor = {
+            let wal = wal.clone();
+            let target = WalOffset::new(ids[2], 0);
+            std::thread::spawn(move || wal.compact_before(target))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let wal = wal.clone();
+            let segments = ids.len();
+            std::thread::spawn(move || {
+                let mut j = 10_000;
+                while wal.segment_ids().len() == segments {
+                    wal.append(&small_entry(j)).unwrap();
+                    j += 1;
+                }
+                let _ = tx.send(());
+            });
+        }
+        let rolled = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(guard);
+        assert!(
+            rolled,
+            "a segment roll was blocked behind the compaction marker scan"
+        );
+        assert!(compactor.join().unwrap().unwrap() >= 1);
     }
 
     fn small_entry(i: usize) -> WalEntry {

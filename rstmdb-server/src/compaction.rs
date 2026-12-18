@@ -84,6 +84,12 @@ fn snapshot_and_compact_with(
     // Fail closed before touching the snapshot store or WAL segments.
     engine.wal().check_writable()?;
 
+    // Snapshots record state up to the WAL head read below. Make the WAL
+    // durable first: under any fsync policy but `every_write`, a power loss
+    // could otherwise leave fsynced snapshots describing entries the
+    // recovered WAL no longer holds.
+    engine.wal().sync()?;
+
     let mut pass = SnapshotPass::default();
 
     // WAL head before anything is persisted, once every write already in the
@@ -767,6 +773,87 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    /// A pass makes the WAL durable before it snapshots anything, so no
+    /// snapshot can describe entries a power loss would take from the WAL.
+    #[test]
+    fn pass_syncs_the_wal_before_snapshotting() {
+        use serde_json::json;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(
+            WalConfig::new(tmp.path().join("wal"))
+                .with_fsync_policy(rstmdb_wal::FsyncPolicy::Never),
+        )
+        .unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("x", "m", 1, json!({}), None)
+            .unwrap();
+        let fsyncs = engine.wal().stats().fsyncs;
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert!(pass.snapshots_created > 0);
+        assert!(
+            engine.wal().stats().fsyncs > fsyncs,
+            "the pass must sync the WAL before writing snapshots"
+        );
+    }
+
+    /// A failed index save leaves the in-memory index matching disk, so later
+    /// passes keep failing instead of compacting history the on-disk index
+    /// still needs, and committed state survives a restart.
+    #[test]
+    fn failed_index_save_never_lets_compaction_drop_needed_state() {
+        use serde_json::json;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("x", "m", 1, json!({}), None)
+            .unwrap();
+        engine
+            .create_instance("busy", "m", 1, json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+
+        // x changes once, then another instance rolls many segments.
+        engine
+            .apply_event("x", "GO", json!({"paid": true}), None, None, None, None)
+            .unwrap();
+        touch(&engine, "busy", 600, "t");
+
+        // index.json can no longer be replaced (stand-in for ENOSPC or EIO on
+        // the index while .snap files still write).
+        let index = tmp.path().join("snapshots/index.json");
+        let on_disk_index = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("blocker"), b"x").unwrap();
+
+        let segments_before = engine.wal().segment_ids();
+        for pass in 1..=5 {
+            assert!(
+                snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).is_err(),
+                "pass {pass} succeeded while the snapshot index could not be saved"
+            );
+        }
+        assert_eq!(
+            engine.wal().segment_ids(),
+            segments_before,
+            "no segment may be deleted"
+        );
+
+        // What stays on disk after the failures is the old index.
+        std::fs::remove_dir_all(&index).unwrap();
+        std::fs::write(&index, &on_disk_index).unwrap();
+        let before = engine.get_instance("x").unwrap();
+        drop(store);
+        drop(engine);
+        let after = reopen(tmp.path()).get_instance("x").unwrap();
+        assert_eq!(before.state, after.state, "state must survive a restart");
+        assert_eq!(before.ctx, after.ctx, "ctx must survive a restart");
     }
 
     fn segment_of(offset: u64) -> rstmdb_wal::SegmentId {
