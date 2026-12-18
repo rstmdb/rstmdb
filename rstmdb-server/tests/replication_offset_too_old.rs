@@ -533,3 +533,91 @@ async fn replica_halts_when_cursor_ahead_of_primary() {
     let _ = other.shutdown_tx.send(());
     cluster.shutdown();
 }
+
+/// `head` is where the primary's next record will be written, so a resume
+/// offset equal to it names a record that does not exist yet: it is as
+/// foreign as one past it. Accepting it would make the replica drop the next
+/// record (written exactly there) as a duplicate.
+#[tokio::test]
+async fn primary_rejects_cursor_equal_to_head() {
+    let primary = spawn_primary(4 * 1024 * 1024).await;
+    write_entries(&primary);
+    let wal = primary.engine.wal();
+    let head = wal.latest_offset().unwrap().as_u64();
+    assert!(
+        wal.read_from(WalOffset::from_u64(head), None)
+            .unwrap()
+            .is_empty(),
+        "no record may exist at head yet"
+    );
+
+    let probe = probe_replication_stream_from(
+        primary.addr,
+        None,
+        last_seq(&primary.engine),
+        head,
+        Duration::from_millis(500),
+    )
+    .await;
+
+    write_more(&primary, "next", 1);
+    let at_head = wal.read_from(WalOffset::from_u64(head), None).unwrap();
+    assert_eq!(
+        at_head.first().unwrap().1.as_u64(),
+        head,
+        "the next record is written at head"
+    );
+    assert_eq!(probe.sync_ok, Some(false));
+    assert_eq!(probe.sync_code.as_deref(), Some("CURSOR_AHEAD_OF_PRIMARY"));
+    assert!(probe.entries.is_empty());
+}
+
+/// The offset path end to end: the replica keeps its persisted cursor, the
+/// primary compacts the segment the cursor points into, and the restarted
+/// replica halts on `OFFSET_TOO_OLD` from the offset check, not the sequence
+/// check (the tests above delete the cursor first).
+#[tokio::test]
+async fn replica_with_cursor_halts_when_its_segment_is_compacted() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    let cursor = ReplicationCursor::load(dir.path())
+        .unwrap()
+        .expect("clean shutdown must persist the replica cursor");
+
+    write_more(&cluster.primary, "d", 300);
+    compact(&cluster.primary);
+    let earliest = cluster.primary.engine.wal().earliest_offset().unwrap();
+    assert!(
+        WalOffset::from_u64(cursor.primary_offset).segment_id() < earliest.segment_id(),
+        "the cursor's segment must be compacted away"
+    );
+
+    let replica = spawn_replica_on(addr, dir.path(), None).await;
+    let reason = wait_halted(&replica).await;
+    assert!(reason.contains("OFFSET_TOO_OLD"), "reason: {reason}");
+    assert!(
+        reason.contains(&format!("WAL offset {}", cursor.primary_offset)),
+        "the offset check must reject the cursor's own offset: {reason}"
+    );
+    assert_eq!(
+        ReplicationCursor::load(dir.path()).unwrap(),
+        Some(cursor),
+        "the cursor is kept, not reset"
+    );
+    assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
+    assert!(replica.metrics.check_health().is_err());
+    replica.stop().await;
+
+    cluster.shutdown();
+}
