@@ -184,17 +184,23 @@ fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupErr
 }
 
 /// Which files of `wal/` and `snapshots/` belong in a backup. From `wal/`
-/// only segment files (`NNNNNNNNNNNNNNNN.wal`): the directory also holds node
-/// state such as a replica's `replication_cursor.json`, which must never be
-/// copied to another node, and temp files that a concurrent atomic write can
-/// rename away between hashing and archiving. Temp files are skipped in
-/// `snapshots/` for the same reason.
+/// only segment files (`NNNNNNNNNNNNNNNN.wal`) and the compaction marker: the
+/// directory also holds node state such as a replica's
+/// `replication_cursor.json`, which must never be copied to another node, and
+/// temp files that a concurrent atomic write can rename away between hashing
+/// and archiving. Temp files are skipped in `snapshots/` for the same reason.
 fn is_backed_up(sub: &str, name: &str) -> bool {
     match sub {
-        "wal" => is_wal_segment_name(name),
+        "wal" => is_wal_segment_name(name) || name == COMPACTION_MARKER,
         _ => !name.ends_with(".tmp"),
     }
 }
+
+/// Written by WAL compaction next to the segments: the last record compacted
+/// away. It describes the archived segments (a replica cursor exactly on it is
+/// still accepted), so a restored primary needs it; it is not a segment, so
+/// `segment_count` leaves it out.
+const COMPACTION_MARKER: &str = "compaction_marker.json";
 
 /// `rstmdb_wal::segment::segment_filename` format: 16 hex digits + `.wal`.
 /// Checked here rather than through `rstmdb-wal` to keep this crate free of
@@ -224,7 +230,7 @@ pub fn write_backup<W: Write>(
 
     let segment_count = files
         .iter()
-        .filter(|(_, f)| f.path.starts_with("wal/"))
+        .filter(|(_, f)| f.path.strip_prefix("wal/").is_some_and(is_wal_segment_name))
         .count();
     let snapshot_count = files
         .iter()
@@ -517,6 +523,33 @@ mod tests {
         assert!(!dst.path().join("wal/replication_cursor.json").exists());
         assert!(!dst.path().join("wal/replication_cursor.json.tmp").exists());
         assert!(!dst.path().join("snapshots/i-3.snap.tmp").exists());
+    }
+
+    /// The compaction marker describes the archived segments, so it is kept
+    /// (a restored primary needs it), but it is not counted as a segment.
+    #[test]
+    fn backup_keeps_compaction_marker_but_does_not_count_it() {
+        let src = make_data_dir();
+        fs::write(
+            src.path().join("wal/compaction_marker.json"),
+            br#"{"compacted_through":42}"#,
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let m = write_backup(
+            src.path(),
+            ManifestMeta::default(),
+            Compression::None,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(m.segment_count, 1);
+        let dst = tempfile::TempDir::new().unwrap();
+        read_backup(std::io::Cursor::new(buf), dst.path(), false).unwrap();
+        assert_eq!(
+            fs::read(dst.path().join("wal/compaction_marker.json")).unwrap(),
+            br#"{"compacted_through":42}"#
+        );
     }
 
     #[test]
