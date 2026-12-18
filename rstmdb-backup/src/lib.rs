@@ -163,6 +163,7 @@ fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupErr
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_file())
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| is_backed_up(sub, name))
             .collect();
         names.sort();
         for name in names {
@@ -180,6 +181,27 @@ fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupErr
         }
     }
     Ok(out)
+}
+
+/// Which files of `wal/` and `snapshots/` belong in a backup. From `wal/`
+/// only segment files (`NNNNNNNNNNNNNNNN.wal`): the directory also holds node
+/// state such as a replica's `replication_cursor.json`, which must never be
+/// copied to another node, and temp files that a concurrent atomic write can
+/// rename away between hashing and archiving. Temp files are skipped in
+/// `snapshots/` for the same reason.
+fn is_backed_up(sub: &str, name: &str) -> bool {
+    match sub {
+        "wal" => is_wal_segment_name(name),
+        _ => !name.ends_with(".tmp"),
+    }
+}
+
+/// `rstmdb_wal::segment::segment_filename` format: 16 hex digits + `.wal`.
+/// Checked here rather than through `rstmdb-wal` to keep this crate free of
+/// engine dependencies.
+fn is_wal_segment_name(name: &str) -> bool {
+    name.strip_suffix(".wal")
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn now_rfc3339() -> String {
@@ -465,6 +487,36 @@ mod tests {
     #[test]
     fn roundtrip_uncompressed() {
         roundtrip(Compression::None);
+    }
+
+    /// A replica's cursor and any temp file are node state, not data: they
+    /// are left out of the archive and out of `segment_count`.
+    #[test]
+    fn backup_skips_replica_cursor_and_temp_files() {
+        let src = make_data_dir();
+        fs::write(
+            src.path().join("wal/replication_cursor.json"),
+            br#"{"primary_offset":1,"local_sequence":1,"local_offset":1}"#,
+        )
+        .unwrap();
+        fs::write(src.path().join("wal/replication_cursor.json.tmp"), b"{").unwrap();
+        fs::write(src.path().join("snapshots/i-3.snap.tmp"), b"partial").unwrap();
+        let mut buf = Vec::new();
+        let m = write_backup(
+            src.path(),
+            ManifestMeta::default(),
+            Compression::None,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(m.segment_count, 1);
+        assert_eq!(m.snapshot_count, 2);
+        let dst = tempfile::TempDir::new().unwrap();
+        read_backup(std::io::Cursor::new(buf), dst.path(), false).unwrap();
+        assert!(dst.path().join("wal/0000000000000001.wal").exists());
+        assert!(!dst.path().join("wal/replication_cursor.json").exists());
+        assert!(!dst.path().join("wal/replication_cursor.json.tmp").exists());
+        assert!(!dst.path().join("snapshots/i-3.snap.tmp").exists());
     }
 
     #[test]

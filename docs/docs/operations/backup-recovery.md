@@ -63,9 +63,10 @@ Backup without stopping the server:
 > `snapshots/` directories directly from the filesystem while the server
 > keeps running; if compaction removes a WAL segment mid-copy, the copy can
 > end up torn/inconsistent. Either stop the server first (see "Cold
-> Backup" above), copy a replica's data directory instead, or use the
-> protocol-based hot backup, which coordinates a consistent, checksummed
-> snapshot server-side.
+> Backup" above), copy a replica's data directory instead (leaving out
+> `wal/replication_cursor.json`, which belongs to that replica only), or use
+> the protocol-based hot backup, which coordinates a consistent, checksummed
+> snapshot server-side and never includes the cursor.
 
 ```bash
 #!/bin/bash
