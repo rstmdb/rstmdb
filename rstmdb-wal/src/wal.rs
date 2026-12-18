@@ -1005,13 +1005,17 @@ mod tests {
         assert!(segs_with_records.len() >= 3);
         wal.sync().unwrap();
         // Each rotation fsyncs the segment it leaves, and sync() the current
-        // one: at least one fsync per segment that holds records.
-        assert!(
-            wal.stats().fsyncs >= segs_with_records.len() as u64,
-            "{} fsync(s) for {} segments holding records: a rotated-out segment is not durable",
-            wal.stats().fsyncs,
-            segs_with_records.len()
-        );
+        // one: every segment holding records had its data really fsynced.
+        // Checked per file (the stats counter counts attempts, not fsyncs).
+        let synced = crate::segment::DATA_SYNCED.lock().unwrap().clone();
+        for id in &segs_with_records {
+            let path = dir.path().join(segment_filename(*id));
+            assert!(
+                synced.contains(&path),
+                "segment {} holds records but its data was never fsynced",
+                id
+            );
+        }
     }
 
     /// The rotation fsync is skipped when nothing is pending: `every_write`

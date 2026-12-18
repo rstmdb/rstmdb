@@ -13,6 +13,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Test-only record of every segment file whose data was really fsynced
+/// (`sync_data` ran), so WAL tests can check durability per segment rather
+/// than through the `fsyncs` stats counter, which counts attempts.
+#[cfg(test)]
+pub(crate) static DATA_SYNCED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Segment identifier (monotonically increasing).
 pub type SegmentId = u64;
 
@@ -196,6 +202,8 @@ impl Segment {
         if self.sync_pending {
             self.file.sync_data()?;
             self.sync_pending = false;
+            #[cfg(test)]
+            DATA_SYNCED.lock().unwrap().push(self.path.clone());
         }
         Ok(())
     }
