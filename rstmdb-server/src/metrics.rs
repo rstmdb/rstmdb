@@ -460,9 +460,9 @@ impl Metrics {
 /// `apply_replicated_entry` — which doesn't update gauges — so a periodic
 /// refresher is needed to keep replica-side metrics accurate.
 pub fn refresh_engine_gauges(engine: &rstmdb_core::StateMachineEngine, metrics: &Metrics) {
-    let instances = engine.get_all_instances();
-    metrics.instances_total.set(instances.len() as f64);
-    metrics.tombstones.set(engine.tombstone_count() as f64);
+    let (live, tombstones) = engine.instance_counts();
+    metrics.instances_total.set(live as f64);
+    metrics.tombstones.set(tombstones as f64);
 
     let machines = engine.list_machines();
     let machine_count: usize = machines.values().map(|v| v.len()).sum();

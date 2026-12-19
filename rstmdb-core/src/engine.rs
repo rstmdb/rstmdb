@@ -1371,6 +1371,21 @@ impl StateMachineEngine {
         self.instances.len()
     }
 
+    /// `(live, tombstones)` in one pass, without cloning instances. For
+    /// gauges refreshed periodically.
+    pub fn instance_counts(&self) -> (usize, usize) {
+        let mut live = 0;
+        let mut tombstones = 0;
+        for entry in self.instances.iter() {
+            if entry.value().read().is_deleted() {
+                tombstones += 1;
+            } else {
+                live += 1;
+            }
+        }
+        (live, tombstones)
+    }
+
     /// Number of soft-deleted instances (tombstones) still held in memory.
     pub fn tombstone_count(&self) -> usize {
         self.instances
@@ -5750,6 +5765,18 @@ mod tests {
             )
             .unwrap();
         assert!(deleted_at_of(&engine, "b") >= before);
+    }
+
+    #[test]
+    fn instance_counts_splits_live_and_tombstones() {
+        let (_dir, engine) = tombstone_engine(true);
+        for id in ["a", "b", "c"] {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        engine.delete_instance("b", None).unwrap();
+        assert_eq!(engine.instance_counts(), (2, 1));
     }
 
     /// More tombstones than one write-gate batch are all purged.

@@ -64,10 +64,15 @@ pub struct Instance {
 
 /// Current time as Unix milliseconds.
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+    millis_since_epoch(std::time::SystemTime::now())
+}
+
+/// Unix milliseconds of `t`; 0 for a time before the epoch (a badly set
+/// clock must not panic a write path).
+fn millis_since_epoch(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
 }
 
 impl Instance {
@@ -355,6 +360,15 @@ mod tests {
         assert_eq!(instance.ctx, json!({"amount": 100}));
         assert_eq!(instance.last_event_id, Some("e-1".to_string()));
         assert_eq!(instance.last_wal_offset, 1);
+    }
+
+    /// A clock set before 1970 yields 0 rather than a panic in a write path.
+    #[test]
+    fn millis_since_epoch_clamps_pre_epoch_clock() {
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
+        assert_eq!(millis_since_epoch(before), 0);
+        let after = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_500);
+        assert_eq!(millis_since_epoch(after), 1_500);
     }
 
     #[test]

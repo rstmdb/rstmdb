@@ -84,6 +84,10 @@ impl TombstoneSweeper {
 
         if let Some(metrics) = &self.metrics {
             metrics.tombstones_purged_total.inc_by(result.purged as f64);
+            if result.purged > 0 {
+                // Don't leave the gauge stale until the next refresh.
+                metrics.tombstones.set(self.engine.tombstone_count() as f64);
+            }
         }
         if result.purged > 0 || result.snapshots_removed > 0 {
             tracing::info!(
@@ -395,12 +399,18 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (engine, store, at) = tombstone_with_snapshot(tmp.path());
         let metrics = Arc::new(Metrics::new().unwrap());
+        metrics.tombstones.set(1.0);
 
         let result = sweeper(&engine, &store, 1)
             .with_metrics(metrics.clone())
             .sweep_once(at + 1001);
         assert_eq!(result.purged, 1);
         assert_eq!(metrics.tombstones_purged_total.get(), 1.0);
+        assert_eq!(
+            metrics.tombstones.get(),
+            0.0,
+            "gauge stale until the next refresh"
+        );
     }
 
     #[test]
