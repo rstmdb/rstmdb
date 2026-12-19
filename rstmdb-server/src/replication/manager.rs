@@ -1373,6 +1373,17 @@ mod tests {
         assert_eq!(mgr.replica_floors.len(), 1);
     }
 
+    /// A retention too large for `Instant` must not panic in `Drop` (a
+    /// double panic during unwinding would abort the process).
+    #[tokio::test]
+    async fn huge_retention_does_not_panic_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, u64::MAX, None);
+        drop(mgr.register_floor("r", Arc::new(AtomicU64::new(first))));
+        assert_eq!(mgr.compaction_floor(), Some(first));
+    }
+
     /// A guard told to release on drop skips the retention window.
     #[tokio::test]
     async fn release_on_drop_skips_retention() {

@@ -142,7 +142,7 @@ replication:
 | `tls_enabled`                | replica    | false      | Connect to primary over TLS                                          |
 | `tls_ca_path`                | replica    | —          | Custom CA for verifying the primary's cert                           |
 | `tls_insecure`               | replica    | false      | Skip TLS verification (development only)                             |
-| `disconnect_retention_secs`  | primary    | 300        | How long a disconnected replica's position still holds back compaction (0 = release at once) |
+| `disconnect_retention_secs`  | primary    | 300        | How long a disconnected replica's position still holds back compaction (0 = release at once, at most 604800 = 7 days) |
 
 ### Environment Variables
 
