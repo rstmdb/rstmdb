@@ -1288,6 +1288,8 @@ impl CommandHandler {
         if let Some(store) = &self.snapshot_store {
             let snapshot = InstanceSnapshot::from_instance(&instance, &snapshot_id)
                 .with_idempotency(self.engine.idempotency_records(instance_id));
+            // Never persist a snapshot ahead of the WAL entries it covers.
+            self.engine.wal().sync()?;
             let meta = store.create_snapshot(&snapshot)?;
 
             Ok(json!({
@@ -3102,6 +3104,44 @@ mod tests {
             &AuthConfig::default(),
         );
         (dir, store, handler)
+    }
+
+    /// SNAPSHOT_INSTANCE syncs the WAL before persisting the snapshot, so the
+    /// snapshot is never durable ahead of the entries it covers.
+    #[test]
+    fn test_snapshot_instance_syncs_wal_first() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StateMachineEngine::new(
+                WalConfig::new(dir.path().join("wal")).with_fsync_policy(FsyncPolicy::Never),
+            )
+            .unwrap(),
+        );
+        engine
+            .put_machine(
+                "order",
+                1,
+                &json!({"states": ["created"], "initial": "created", "transitions": []}),
+            )
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        let store = Arc::new(SnapshotStore::open(dir.path().join("snapshots")).unwrap());
+        let handler = CommandHandler::with_snapshot_store_and_auth(
+            engine.clone(),
+            store,
+            &AuthConfig::default(),
+        );
+        let before = engine.wal().stats().fsyncs;
+        let mut session = test_session();
+        let response = handler.handle(
+            &mut session,
+            &Request::new("1", Operation::SnapshotInstance)
+                .with_params(json!({ "instance_id": "i-1" })),
+        );
+        assert!(response.is_ok());
+        assert!(engine.wal().stats().fsyncs > before);
     }
 
     /// A manual snapshot built from older state than the store already holds
