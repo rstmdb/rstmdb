@@ -143,6 +143,9 @@ pub struct ReplicaClient {
     /// are skipped, not re-applied. Counted from actual records, never from
     /// sequence arithmetic: a failed append can burn a sequence number.
     pending_skip: parking_lot::Mutex<VecDeque<HeldRecord>>,
+    /// Primary offset of the last cursor stored on disk (where a crash
+    /// would resume), reported to the primary in ACKs.
+    persisted_primary_offset: AtomicU64,
     /// Set when replication must stop for good (see [`Self::halted`]).
     halted: parking_lot::Mutex<Option<String>>,
     /// Receives the halt reason so `/health` and metrics can report it.
@@ -215,6 +218,7 @@ impl ReplicaClient {
             primary_latest_write_ts_ms: Arc::new(AtomicU64::new(0)),
             reconnect_attempts: Arc::new(AtomicU32::new(0)),
             pending_skip: parking_lot::Mutex::new(resume.skip),
+            persisted_primary_offset: AtomicU64::new(resume.primary_offset),
             halted: parking_lot::Mutex::new(halted),
             metrics: None,
             cursor_local_sequence: AtomicU64::new(resume.local_sequence),
@@ -385,6 +389,9 @@ impl ReplicaClient {
             _ => return Err("unexpected handshake response".into()),
         }
 
+        // Persisted cursor offset last reported to the primary.
+        let mut reported_persisted = 0u64;
+
         // Stream entries
         loop {
             let n = stream.read(&mut buf).await?;
@@ -415,11 +422,14 @@ impl ReplicaClient {
                                 // ACK every outcome: a duplicate or skipped
                                 // entry is already held locally, and the
                                 // primary's sync barrier (if any) must resolve.
+                                let persisted = self.persisted_primary_offset();
                                 let ack = ReplicationMessage::ReplicateAck {
                                     sequence,
                                     applied_offset: offset,
+                                    persisted_offset: Some(persisted),
                                 };
                                 Self::send_message(&mut stream, &ack).await?;
+                                reported_persisted = persisted;
                             }
                             Err(ProcessError::Halted(reason)) => {
                                 return Err(reason.into());
@@ -467,8 +477,19 @@ impl ReplicaClient {
                                 .store(primary_latest_write_ts_ms, Ordering::Release);
                         }
                         // Let an idle replica's cursor catch up with the time
-                        // cadence even when no further entries arrive.
+                        // cadence even when no further entries arrive, and tell
+                        // the primary, which keeps history from that point.
                         self.maybe_persist_cursor();
+                        let persisted = self.persisted_primary_offset();
+                        if persisted > reported_persisted {
+                            let ack = ReplicationMessage::ReplicateAck {
+                                sequence: self.last_applied_sequence.load(Ordering::Acquire),
+                                applied_offset: self.last_applied_primary_offset(),
+                                persisted_offset: Some(persisted),
+                            };
+                            Self::send_message(&mut stream, &ack).await?;
+                            reported_persisted = persisted;
+                        }
                     }
 
                     _ => {
@@ -644,7 +665,11 @@ impl ReplicaClient {
             local_offset,
         };
         match cursor.store(self.engine.wal().dir()) {
-            Ok(()) => st.unpersisted = 0,
+            Ok(()) => {
+                st.unpersisted = 0;
+                self.persisted_primary_offset
+                    .fetch_max(primary_offset, Ordering::Release);
+            }
             Err(e) => tracing::warn!("Failed to persist replica cursor: {}", e),
         }
     }
@@ -664,6 +689,11 @@ impl ReplicaClient {
             }
             *h = Some(reason);
         }
+    }
+
+    /// Primary WAL offset of the cursor last stored on disk.
+    pub fn persisted_primary_offset(&self) -> u64 {
+        self.persisted_primary_offset.load(Ordering::Acquire)
     }
 
     /// Highest primary WAL offset this replica holds.

@@ -460,6 +460,10 @@ impl ReplicationManager {
         // has; subsequent ACKs only advance it.
         let last_acked_sequence = Arc::new(AtomicU64::new(last_sequence));
         let last_acked_offset = Arc::new(AtomicU64::new(last_primary_offset));
+        // Where the replica would resume after a crash: its persisted cursor,
+        // which can trail its ACKs. Seeded with the handshake offset (the
+        // cursor it just resumed from). This, not the ACK, holds the floor.
+        let floor_offset = Arc::new(AtomicU64::new(last_primary_offset));
 
         // Pin compaction below this replica from now until this handler
         // returns — through catch-up, gap-fill and live streaming, and
@@ -468,7 +472,7 @@ impl ReplicationManager {
         // unless this primary drops the replica as stuck (eviction or a timed
         // out write), which releases it at once.
         // Only accepted handshakes get here, so rejected replicas pin nothing.
-        let mut floor = self.register_floor(&replica_id, last_acked_offset.clone());
+        let mut floor = self.register_floor(&replica_id, floor_offset.clone());
 
         // Send sync response
         let resp = ReplicationMessage::ReplicateSyncResponse {
@@ -502,6 +506,7 @@ impl ReplicationManager {
         let mgr_reader = self.clone();
         let ack_seq = last_acked_sequence.clone();
         let ack_off = last_acked_offset.clone();
+        let floor_off = floor_offset.clone();
         let reader_handle = tokio::spawn(async move {
             let mut decoder = Decoder::new();
             let mut buf = [0u8; super::REPLICATION_READ_BUF_SIZE];
@@ -515,8 +520,15 @@ impl ReplicationManager {
                             if let Ok(ReplicationMessage::ReplicateAck {
                                 sequence,
                                 applied_offset,
+                                persisted_offset,
                             }) = ReplicationMessage::from_bytes(&payload)
                             {
+                                // Replicas that report no persisted cursor
+                                // keep the floor on their ACKs.
+                                let floor_to = persisted_offset.unwrap_or(applied_offset);
+                                if floor_to > 0 {
+                                    floor_off.fetch_max(floor_to, Ordering::Release);
+                                }
                                 ack_seq.fetch_max(sequence, Ordering::Release);
                                 if applied_offset > 0 {
                                     let prev = ack_off.fetch_max(applied_offset, Ordering::Release);
