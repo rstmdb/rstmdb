@@ -724,6 +724,60 @@ mod tests {
         (instances, engine.machine_records().unwrap())
     }
 
+    /// Passes that fail on the index write must not leave the in-memory
+    /// snapshot index ahead of disk: a later pass would trust it, snapshot
+    /// nothing, and compact away the WAL that the on-disk index still needs.
+    #[test]
+    fn failed_index_save_does_not_let_compaction_lose_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine
+            .create_instance("x", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        engine
+            .create_instance("busy", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+
+        // x changes once, then another instance rolls many segments.
+        engine
+            .apply_event(
+                "x",
+                "GO",
+                serde_json::json!({"paid": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        touch(&engine, "busy", 600, "t");
+
+        // index.json cannot be replaced; the bytes on disk stay the old index.
+        let index = tmp.path().join("snapshots/index.json");
+        let on_disk_index = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("blocker"), b"x").unwrap();
+        for _ in 0..5 {
+            assert!(
+                snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).is_err(),
+                "a pass must keep failing while the index cannot be written"
+            );
+        }
+        std::fs::remove_dir_all(&index).unwrap();
+        std::fs::write(&index, &on_disk_index).unwrap();
+
+        let before = engine.get_instance("x").unwrap();
+        drop(store);
+        drop(engine);
+        let after = reopen(tmp.path()).get_instance("x").unwrap();
+        assert_eq!(before.state, after.state);
+        assert_eq!(before.ctx, after.ctx);
+    }
+
     fn reopen(dir: &std::path::Path) -> StateMachineEngine {
         let store = SnapshotStore::open(dir.join("snapshots")).unwrap();
         StateMachineEngine::new_with_recovery(small_wal(dir), store.load_recovery_state().unwrap())

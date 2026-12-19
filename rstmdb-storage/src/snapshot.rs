@@ -225,7 +225,21 @@ impl SnapshotStore {
             let mut index = self.index.write();
             index.insert(snapshot.instance_id.clone(), meta.clone())
         };
-        self.save_index()?;
+        if let Err(e) = self.save_index() {
+            // Keep the in-memory index equal to the one on disk: compaction
+            // decides what WAL to delete from it.
+            {
+                let mut index = self.index.write();
+                match &previous {
+                    Some(prev) => index.insert(snapshot.instance_id.clone(), prev.clone()),
+                    None => index.remove(&snapshot.instance_id),
+                };
+            }
+            if previous.as_ref().map(|p| &p.snapshot_id) != Some(&meta.snapshot_id) {
+                let _ = fs::remove_file(&snapshot_path);
+            }
+            return Err(e);
+        }
         if let Some(prev) = previous {
             if prev.snapshot_id != meta.snapshot_id {
                 let _ = fs::remove_file(self.snapshot_path(&prev.snapshot_id));
@@ -513,6 +527,45 @@ mod tests {
         let loaded = store.load_snapshot("snap-1").unwrap();
         assert_eq!(loaded.instance_id, "i-1");
         assert_eq!(loaded.state, "paid");
+    }
+
+    /// Replaces index.json with a non-empty directory so it cannot be
+    /// rewritten (a stand-in for ENOSPC/EIO on the index write).
+    fn block_index(dir: &std::path::Path) {
+        let index = dir.join(INDEX_FILE);
+        let _ = fs::remove_file(&index);
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("blocker"), b"x").unwrap();
+    }
+
+    /// A failed index write must leave the in-memory index as it was:
+    /// compaction trusts it to match what is on disk.
+    #[test]
+    fn create_snapshot_rolls_back_when_index_write_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let i1 = Instance::new("i-1", "order", 1, "a", json!({}), 5);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&i1, "snap-1"))
+            .unwrap();
+
+        block_index(dir.path());
+        let newer = Instance::new("i-1", "order", 1, "b", json!({}), 9);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-2"))
+            .is_err());
+        let fresh = Instance::new("i-2", "order", 1, "a", json!({}), 7);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&fresh, "snap-3"))
+            .is_err());
+
+        let meta = store.get_snapshot_meta("i-1").unwrap();
+        assert_eq!((meta.snapshot_id.as_str(), meta.wal_offset), ("snap-1", 5));
+        assert!(store.get_snapshot_meta("i-2").is_none());
+        assert_eq!(store.min_wal_offset(), Some(5));
+        assert!(dir.path().join("snap-1.snap").exists());
+        assert!(!dir.path().join("snap-2.snap").exists());
+        assert!(!dir.path().join("snap-3.snap").exists());
     }
 
     #[test]
