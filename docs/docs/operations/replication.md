@@ -294,7 +294,7 @@ The same halt applies if the replica detects that its local WAL has diverged fro
 To recover:
 
 1. Stop the replica.
-2. Restore a recent primary backup (snapshots + WAL) into the replica's `storage.data_dir`. Emptying the directory does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
+2. Empty the replica's `storage.data_dir`, then restore a recent primary backup (snapshots + WAL) into it. The replica loads the snapshots, replays the WAL tail, and then catches up from the primary. Emptying the directory without restoring does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
 3. Start the replica.
 
 Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.

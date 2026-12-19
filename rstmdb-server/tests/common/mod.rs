@@ -108,6 +108,10 @@ pub struct ReplicaOpts {
     /// Cursor persist cadence `(every_entries, every)` passed to
     /// `ReplicaClient::with_cursor_persist`. `None` keeps the client default.
     pub cursor_persist: Option<(u64, Duration)>,
+    /// If Some, recover from this snapshot directory at startup, as
+    /// `main.rs` does with `storage.data_dir/snapshots` (for example a
+    /// replica seeded from a primary backup).
+    pub snapshots_dir: Option<PathBuf>,
 }
 
 impl Default for ReplicaOpts {
@@ -118,6 +122,7 @@ impl Default for ReplicaOpts {
             reconnect_delay_secs: 0,
             reconnect_max_delay_secs: 1,
             cursor_persist: None,
+            snapshots_dir: None,
         }
     }
 }
@@ -282,7 +287,14 @@ impl Cluster {
         let wal_config = WalConfig::new(&wal_path)
             .with_segment_size(4 * 1024 * 1024)
             .with_fsync_policy(FsyncPolicy::Never);
-        let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
+        let recovery = match &opts.snapshots_dir {
+            Some(dir) => rstmdb_storage::SnapshotStore::open(dir)
+                .unwrap()
+                .load_recovery_state()
+                .unwrap(),
+            None => rstmdb_core::RecoveryState::default(),
+        };
+        let engine = Arc::new(StateMachineEngine::new_with_recovery(wal_config, recovery).unwrap());
         let metrics = Arc::new(Metrics::new().unwrap());
 
         let repl_config = ReplicationConfig {

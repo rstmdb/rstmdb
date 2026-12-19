@@ -245,14 +245,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_store = Arc::new(SnapshotStore::open(&snapshot_dir)?);
 
     // Recover: persisted machines + instance snapshots, then the remaining WAL.
-    // Replicas keep full-WAL replay: their in-memory offsets come from the
-    // primary while local WAL offsets differ, so snapshot coverage by offset
-    // is not meaningful there.
-    let recovery = if config.replication.is_replica() {
-        rstmdb_core::RecoveryState::default()
-    } else {
-        snapshot_store.load_recovery_state()?
-    };
+    // This also runs on replicas. A replica never writes snapshots itself, so
+    // any it has came with its WAL: from a primary backup restored into its
+    // data dir (the documented way to rebuild one after compaction), or from
+    // its own past as a primary. Either way snapshot offsets and local WAL
+    // offsets come from the same WAL, and entries the replica appends later
+    // land past every snapshot. Skipping them would recover only the WAL tail
+    // of a restored backup and leave the replica silently diverged.
+    let recovery = snapshot_store.load_recovery_state()?;
 
     // Create state machine engine
     let engine = Arc::new(
@@ -269,16 +269,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // A FLUSH_ALL marker newer than the snapshot store (crash before the
     // store was cleared): recovery already ignored the stale files, now
     // delete them so compaction never sees them.
-    if !config.replication.is_replica() {
-        if let Some(flush_offset) = engine.last_flush_offset() {
-            let discarded = snapshot_store.discard_before(flush_offset)?;
-            if discarded > 0 {
-                tracing::info!(
-                    "Discarded {} snapshots older than FLUSH_ALL at offset {}",
-                    discarded,
-                    flush_offset
-                );
-            }
+    if let Some(flush_offset) = engine.last_flush_offset() {
+        let discarded = snapshot_store.discard_before(flush_offset)?;
+        if discarded > 0 {
+            tracing::info!(
+                "Discarded {} snapshots older than FLUSH_ALL at offset {}",
+                discarded,
+                flush_offset
+            );
         }
     }
 

@@ -533,3 +533,88 @@ async fn replica_halts_when_cursor_ahead_of_primary() {
     let _ = other.shutdown_tx.send(());
     cluster.shutdown();
 }
+
+/// Copies the regular files of `src` into `dst` (a backup restore stand-in).
+fn copy_dir_files(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// The documented recovery for `OFFSET_TOO_OLD`: restore a primary backup
+/// (snapshots + compacted WAL) into the replica's data dir. The replica must
+/// recover the snapshotted state, not just the WAL tail, and then catch up.
+#[tokio::test]
+async fn replica_seeded_from_primary_backup_recovers_snapshots() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+    // Move every instance past its create so compaction can drop the creates.
+    for i in 0..300 {
+        cluster
+            .primary
+            .engine
+            .apply_event(&format!("c-{i}"), "PAY", json!({}), None, None, None, None)
+            .unwrap();
+    }
+
+    // Primary backup: snapshot everything, compact, copy snapshots + WAL.
+    let primary_snaps = TempDir::new().unwrap();
+    let store = rstmdb_storage::SnapshotStore::open(primary_snaps.path()).unwrap();
+    let pass = rstmdb_server::compaction::snapshot_and_compact(
+        &cluster.primary.engine,
+        &store,
+        rstmdb_server::compaction::SnapshotMode::Changed,
+    )
+    .unwrap();
+    assert!(pass.segments_deleted >= 1, "compaction must delete history");
+
+    let data = TempDir::new().unwrap();
+    let wal_dir = data.path().join("wal");
+    let snap_dir = data.path().join("snapshots");
+    copy_dir_files(cluster.primary._wal_dir.path(), &wal_dir);
+    copy_dir_files(primary_snaps.path(), &snap_dir);
+
+    write_more(&cluster.primary, "after", 20);
+
+    cluster.replicas.push(
+        Cluster::spawn_replica_with(
+            addr,
+            ReplicaOpts {
+                wal_dir: Some(wal_dir.clone()),
+                snapshots_dir: Some(snap_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    converge_exactly(&cluster).await;
+    assert!(cluster.replicas[0].client.halted().is_none());
+    assert_eq!(cluster.replicas[0].engine.instance_count(), 320);
+
+    // Restart on the same data dir: snapshots + local WAL still recover.
+    stop_replica(&mut cluster).await;
+    write_more(&cluster.primary, "later", 5);
+    cluster.replicas.push(
+        Cluster::spawn_replica_with(
+            addr,
+            ReplicaOpts {
+                wal_dir: Some(wal_dir),
+                snapshots_dir: Some(snap_dir),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    converge_exactly(&cluster).await;
+    assert_eq!(cluster.replicas[0].engine.instance_count(), 325);
+
+    cluster.shutdown();
+}
