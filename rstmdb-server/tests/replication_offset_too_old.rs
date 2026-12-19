@@ -485,6 +485,42 @@ async fn primary_rejects_cursor_ahead_of_head() {
     assert!(probe.entries.is_empty());
 }
 
+/// `latest_offset()` is where the next record will be written, so no record
+/// exists there yet: a resume offset equal to it is as foreign as one past
+/// it. Accepting it would make the replica drop the next write as a
+/// duplicate.
+#[tokio::test]
+async fn primary_rejects_cursor_equal_to_head() {
+    let primary = spawn_primary(4 * 1024 * 1024).await;
+    write_entries(&primary);
+    let wal = primary.engine.wal();
+    let head = wal.latest_offset().unwrap().as_u64();
+    assert!(wal
+        .read_from(WalOffset::from_u64(head), None)
+        .unwrap()
+        .is_empty());
+
+    let probe = probe_replication_stream_from(
+        primary.addr,
+        None,
+        last_seq(&primary.engine),
+        head,
+        Duration::from_millis(500),
+    )
+    .await;
+
+    write_more(&primary, "next", 1);
+    let next = wal.read_from(WalOffset::from_u64(head), None).unwrap();
+    assert_eq!(
+        next.first().unwrap().1.as_u64(),
+        head,
+        "next write lands at head"
+    );
+
+    assert_eq!(probe.sync_ok, Some(false));
+    assert_eq!(probe.sync_code.as_deref(), Some("CURSOR_AHEAD_OF_PRIMARY"));
+}
+
 /// A replica re-pointed at a new primary with a cursor from the old one,
 /// beyond the new primary's head, halts instead of dropping the new
 /// primary's writes as duplicates.

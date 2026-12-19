@@ -301,7 +301,7 @@ Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from 
 
 If the cursor file exists but is corrupt, or names a record that the replica's local WAL does not hold, the replica halts at startup the same way instead of falling back to the approximate sequence check, which could skip entries. Rebuild it as described above.
 
-If a replica's cursor points past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
+If a replica's cursor points at or past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
 
 When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
