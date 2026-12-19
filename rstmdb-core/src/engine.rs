@@ -1395,23 +1395,24 @@ impl StateMachineEngine {
     /// `cutoff_ms`, with their idempotency cache entries. Returns the number
     /// removed.
     ///
-    /// The write gate is taken exclusively only when there is something to
-    /// purge, and each id is re-checked atomically inside `remove_if` (it may
+    /// The write gate is taken exclusively, and only in batches of
+    /// [`PURGE_BATCH`] ids, so a mass expiry pauses client writes and
+    /// replication apply briefly and repeatedly rather than for the whole
+    /// purge. Each id is re-checked atomically inside `remove_if` (it may
     /// have been re-created since).
     pub fn purge_tombstone_ids(&self, ids: &[String], cutoff_ms: i64) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
-        let _gate = self.write_gate.write();
         let mut removed = 0;
-        for id in ids {
-            let gone = self
-                .instances
-                .remove_if(id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
-                .is_some();
-            if gone {
-                self.idempotency_cache.remove(id);
-                removed += 1;
+        for batch in ids.chunks(PURGE_BATCH) {
+            let _gate = self.write_gate.write();
+            for id in batch {
+                let gone = self
+                    .instances
+                    .remove_if(id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
+                    .is_some();
+                if gone {
+                    self.idempotency_cache.remove(id);
+                    removed += 1;
+                }
             }
         }
         removed
@@ -2060,6 +2061,9 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
 }
 
 /// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
+/// Tombstones purged per exclusive write-gate acquisition.
+const PURGE_BATCH: usize = 1024;
+
 fn tombstone_expired(instance: &Instance, cutoff_ms: i64) -> bool {
     instance.is_deleted() && instance.deleted_at.is_some_and(|t| t <= cutoff_ms)
 }
@@ -5586,6 +5590,18 @@ mod tests {
         (dir, engine)
     }
 
+    /// Like `tombstone_engine(true)` without per-write fsyncs or tiny
+    /// segments, for tests that write thousands of entries.
+    fn bulk_tombstone_engine() -> (TempDir, StateMachineEngine) {
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::Never);
+        let engine = StateMachineEngine::new(config).unwrap();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        (dir, engine)
+    }
+
     fn deleted_at_of(engine: &StateMachineEngine, id: &str) -> i64 {
         engine
             .instances_for_snapshot()
@@ -5660,6 +5676,72 @@ mod tests {
             .unwrap();
         assert_eq!(engine.purge_tombstones(i64::MAX), 0);
         assert!(engine.get_instance("a").is_ok());
+    }
+
+    /// More tombstones than one write-gate batch are all purged.
+    #[test]
+    fn purge_spans_several_batches() {
+        let (_dir, engine) = bulk_tombstone_engine();
+        let n = PURGE_BATCH * 2 + 7;
+        for i in 0..n {
+            let id = format!("t-{i}");
+            engine
+                .create_instance(&id, "order", 1, json!({}), None)
+                .unwrap();
+            engine.delete_instance(&id, None).unwrap();
+        }
+        engine
+            .create_instance("live", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), n);
+        assert_eq!(engine.tombstone_count(), 0);
+        assert!(engine.get_instance("live").is_ok());
+    }
+
+    /// Ids re-created between the candidate scan and the purge (the window
+    /// a sweep leaves while it deletes snapshots) are re-checked and kept,
+    /// including when a creator runs concurrently with the purge itself.
+    #[test]
+    fn purge_with_stale_candidates_keeps_recreated_instances() {
+        let (_dir, engine) = bulk_tombstone_engine();
+        let n = PURGE_BATCH + 300;
+        let ids: Vec<String> = (0..n).map(|i| format!("r-{i}")).collect();
+        for id in &ids {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+            engine.delete_instance(id, None).unwrap();
+        }
+        let expired = engine.expired_tombstones(i64::MAX);
+        assert_eq!(expired.len(), n);
+
+        // Every 4th id is re-created before the purge, every 4th + 2 while
+        // it runs; the rest stay tombstones.
+        for id in ids.iter().step_by(4) {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| engine.purge_tombstone_ids(&expired, i64::MAX));
+            scope.spawn(|| {
+                for id in ids.iter().skip(2).step_by(4) {
+                    engine
+                        .create_instance(id, "order", 1, json!({}), None)
+                        .unwrap();
+                }
+            });
+        });
+
+        for (i, id) in ids.iter().enumerate() {
+            match i % 4 {
+                0 | 2 => {
+                    let inst = engine.get_instance(id).expect("re-created instance lost");
+                    assert!(!inst.is_deleted());
+                }
+                _ => assert!(!engine.contains_instance(id)),
+            }
+        }
     }
 
     #[test]
