@@ -406,6 +406,53 @@ async fn replica_halts_on_offset_too_old() {
     cluster.shutdown();
 }
 
+/// A replica with a persisted cursor whose history was compacted halts on
+/// the exact offset check, not the sequence fallback.
+#[tokio::test]
+async fn replica_with_cursor_halts_on_offset_too_old() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    let cursor = ReplicationCursor::load(dir.path())
+        .unwrap()
+        .expect("clean shutdown must persist the replica cursor");
+
+    write_more(&cluster.primary, "d", 300);
+    compact(&cluster.primary);
+    let earliest = cluster
+        .primary
+        .engine
+        .wal()
+        .segment_ids()
+        .first()
+        .copied()
+        .unwrap();
+    assert!(WalOffset::from_u64(cursor.primary_offset).segment_id() < earliest);
+
+    let replica = spawn_replica_on(addr, dir.path(), None).await;
+    let reason = wait_halted(&replica).await;
+    assert!(reason.contains("OFFSET_TOO_OLD"), "reason: {reason}");
+    assert!(
+        reason.contains(&format!("WAL offset {}", cursor.primary_offset)),
+        "must be refused by the offset check: {reason}"
+    );
+    assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
+    assert_eq!(cluster.primary.manager.connected_replica_count(), 0);
+    replica.stop().await;
+
+    cluster.shutdown();
+}
+
 /// Waits up to 5 s for the replica client to halt and returns the reason.
 async fn wait_halted(replica: &ReplicaNode) -> String {
     let start = Instant::now();

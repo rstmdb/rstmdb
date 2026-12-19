@@ -915,8 +915,10 @@ mod tests {
         ReplicationManager::new(ReplicationConfig::default(), engine, rx, None, None)
     }
 
-    /// Compaction landing after the start position was validated but before
-    /// the WAL read must not let the read silently begin at a later segment.
+    /// Compaction landing between the WAL read and the start-position check
+    /// must fail the catch-up: had it landed just before the read, the read
+    /// would have silently begun at a later segment, and only the check that
+    /// follows the read can tell.
     #[tokio::test]
     async fn catchup_read_fails_when_compaction_races_offset_path() {
         let dir = tempfile::TempDir::new().unwrap();
