@@ -24,6 +24,10 @@ pub mod server;
 pub mod session;
 pub mod stream;
 pub mod tls;
+pub mod tombstones;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use auth::TokenValidator;
 pub use backup::{backup_head, BackupOpError, BackupRegistry, BeginOutcome, CHUNK_SIZE};
@@ -39,3 +43,4 @@ pub use metrics::{run_metrics_server, Metrics};
 pub use replication::{ReplicaClient, ReplicationManager};
 pub use server::{Server, ServerConfig};
 pub use session::Session;
+pub use tombstones::TombstoneSweeper;

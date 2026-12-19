@@ -412,6 +412,7 @@ pub struct CompactionStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{machine, reopen, small_wal};
     use rstmdb_storage::SnapshotStore;
     use rstmdb_wal::{FsyncPolicy, WalConfig};
 
@@ -424,12 +425,6 @@ mod tests {
         );
         let snapshot_store = Arc::new(SnapshotStore::open(tmp.join("snapshots")).unwrap());
         CompactionManager::new(engine, snapshot_store, CompactionConfig::default())
-    }
-
-    fn small_wal(dir: &std::path::Path) -> WalConfig {
-        WalConfig::new(dir.join("wal"))
-            .with_segment_size(4096)
-            .with_fsync_policy(FsyncPolicy::EveryWrite)
     }
 
     /// Regression: before durable recovery, compaction deleted WAL segments
@@ -746,7 +741,7 @@ mod tests {
         )
         .unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("x", "m", 1, serde_json::json!({}), None)
             .unwrap();
@@ -767,7 +762,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("x", "m", 1, serde_json::json!({}), None)
             .unwrap();
@@ -813,12 +808,6 @@ mod tests {
         assert_eq!(before.ctx, after.ctx);
     }
 
-    fn reopen(dir: &std::path::Path) -> StateMachineEngine {
-        let store = SnapshotStore::open(dir.join("snapshots")).unwrap();
-        StateMachineEngine::new_with_recovery(small_wal(dir), store.load_recovery_state().unwrap())
-            .unwrap()
-    }
-
     /// Drops `engine`, restarts from the same WAL dir + snapshot store, and
     /// checks the recovered engine equals the one that was dropped.
     fn assert_restart_equals(dir: &std::path::Path, engine: StateMachineEngine) {
@@ -826,17 +815,6 @@ mod tests {
         drop(engine);
         let after = engine_view(&reopen(dir));
         assert_eq!(before, after, "restart changed engine state");
-    }
-
-    fn boundary_machine() -> serde_json::Value {
-        serde_json::json!({
-            "states": ["a", "b"],
-            "initial": "a",
-            "transitions": [
-                {"from": "a", "event": "GO", "to": "b"},
-                {"from": ["a", "b"], "event": "TOUCH", "to": "a"}
-            ]
-        })
     }
 
     fn touch(engine: &StateMachineEngine, id: &str, n: usize, tag: &str) {
@@ -885,7 +863,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("idle", "m", 1, json!({"idle": true}), Some("c-idle"))
             .unwrap();
@@ -912,7 +890,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("gone", "m", 1, json!({}), None)
             .unwrap();
@@ -937,7 +915,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("a", "m", 1, json!({}), None)
             .unwrap();
@@ -989,7 +967,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("busy", "m", 1, json!({}), None)
             .unwrap();
@@ -1001,7 +979,7 @@ mod tests {
             SnapshotMode::Changed,
             || None,
             || {
-                engine.put_machine("late", 1, &boundary_machine()).unwrap();
+                engine.put_machine("late", 1, &machine()).unwrap();
                 engine
                     .create_instance("late-i", "late", 1, json!({"late": true}), Some("c-late"))
                     .unwrap();
@@ -1036,7 +1014,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("old", 1, &boundary_machine()).unwrap();
+        engine.put_machine("old", 1, &machine()).unwrap();
         engine
             .create_instance("gone", "old", 1, json!({}), None)
             .unwrap();
@@ -1046,7 +1024,7 @@ mod tests {
         assert_eq!(engine.last_flush_offset(), Some(flush));
         // No store.clear(): "gone"'s snapshot is now stale.
 
-        engine.put_machine("new", 1, &boundary_machine()).unwrap();
+        engine.put_machine("new", 1, &machine()).unwrap();
         engine
             .create_instance("x", "new", 1, json!({}), None)
             .unwrap();
@@ -1083,7 +1061,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("busy", "m", 1, json!({}), None)
             .unwrap();
@@ -1126,7 +1104,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
         let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("busy", "m", 1, json!({}), None)
             .unwrap();
@@ -1165,7 +1143,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = Arc::new(StateMachineEngine::new(small_wal(tmp.path())).unwrap());
         let store = Arc::new(SnapshotStore::open(tmp.path().join("snapshots")).unwrap());
-        engine.put_machine("m", 1, &boundary_machine()).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
         engine
             .create_instance("busy", "m", 1, json!({}), None)
             .unwrap();

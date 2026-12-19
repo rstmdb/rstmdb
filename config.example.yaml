@@ -60,6 +60,14 @@ storage:
   # The oldest key is forgotten when a new one would exceed the limit.
   max_idempotency_keys_per_instance: 1000
 
+  # Seconds a deleted instance (tombstone) is kept before it is purged
+  # (0 = keep forever). Env: RSTMDB_TOMBSTONE_RETENTION_SECS
+  # When unset: 86400 (24 h) if allow_instance_recreate is true, forever if it
+  # is false, so deleted IDs are never reused.
+  # WARNING: setting a non-zero value with allow_instance_recreate: false lets
+  # a deleted ID be re-created once the window has passed.
+  # tombstone_retention_secs: 86400
+
 # TLS settings
 tls:
   # Enable TLS

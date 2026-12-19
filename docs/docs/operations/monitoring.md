@@ -48,6 +48,8 @@ curl http://localhost:9090/metrics
 | `rstmdb_instances_by_state{machine,state}` | Gauge | Instances by machine and state |
 | `rstmdb_events_applied_total{machine}` | Counter | Events applied by machine |
 | `rstmdb_transitions_total{machine,from,to}` | Counter | Transitions by machine and states |
+| `rstmdb_tombstones` | Gauge | Deleted instances (tombstones) currently held in memory, waiting for the retention sweep |
+| `rstmdb_tombstones_purged_total` | Counter | Tombstones purged by the retention sweep (see `storage.tombstone_retention_secs`) |
 
 ### WAL Metrics
 
