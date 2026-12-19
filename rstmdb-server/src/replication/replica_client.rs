@@ -631,7 +631,8 @@ impl ReplicaClient {
         if local_offset == 0 {
             return;
         }
-        st.unpersisted = 0;
+        // `last` rate-limits retries; `unpersisted` is cleared only once the
+        // cursor is stored, so a failed persist is retried on the next tick.
         st.last = Instant::now();
         if let Err(e) = self.engine.wal().sync() {
             tracing::warn!("Replica cursor not persisted: WAL sync failed: {}", e);
@@ -642,8 +643,9 @@ impl ReplicaClient {
             local_sequence,
             local_offset,
         };
-        if let Err(e) = cursor.store(self.engine.wal().dir()) {
-            tracing::warn!("Failed to persist replica cursor: {}", e);
+        match cursor.store(self.engine.wal().dir()) {
+            Ok(()) => st.unpersisted = 0,
+            Err(e) => tracing::warn!("Failed to persist replica cursor: {}", e),
         }
     }
 
@@ -941,6 +943,34 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(cursor.local_offset, head.1.as_u64());
+    }
+
+    /// A failed persist keeps the entries counted as unpersisted, so the
+    /// next heartbeat retries it even on an idle replica.
+    #[test]
+    fn failed_cursor_persist_is_retried() {
+        let (_p, entries) = primary_entries(2);
+        let dir = TempDir::new().unwrap();
+        let engine = replica_engine(dir.path());
+        let c = client(engine).with_cursor_persist(u64::MAX, Duration::ZERO);
+
+        // The cursor cannot be renamed into place: every persist fails.
+        let path = ReplicationCursor::path(dir.path());
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("blocker"), b"x").unwrap();
+        let mut last_offset = 0;
+        for (off, e) in entries.iter().cloned() {
+            c.process_replicated_entry(off, e, 0).unwrap();
+            last_offset = off;
+        }
+        c.persist_cursor();
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(ReplicationCursor::load(dir.path()).unwrap().is_none());
+
+        // No new entries: only a retry can write the cursor now.
+        c.maybe_persist_cursor();
+        let cursor = ReplicationCursor::load(dir.path()).unwrap();
+        assert_eq!(cursor.map(|c| c.primary_offset), Some(last_offset));
     }
 
     #[test]
