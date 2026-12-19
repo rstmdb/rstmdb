@@ -191,6 +191,11 @@ impl Segment {
         Ok(offset)
     }
 
+    /// Whether records were written since the last sync.
+    pub fn sync_pending(&self) -> bool {
+        self.sync_pending
+    }
+
     /// Syncs the segment to disk.
     pub fn sync(&mut self) -> Result<(), WalError> {
         if self.sync_pending {
