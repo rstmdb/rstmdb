@@ -74,49 +74,94 @@ impl TombstoneSweeper {
             i64::try_from(self.retention_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
         let cutoff = now_ms.saturating_sub(retention_ms);
 
-        let _held = self.gate.as_ref().map(|g| g.lock());
-        let purged = self.engine.purge_tombstones(cutoff);
+        let result = match (&self.store, &self.gate) {
+            (Some(store), Some(gate)) => self.sweep_with_store(store, gate, cutoff),
+            _ => SweepResult {
+                purged: self.engine.purge_tombstones(cutoff),
+                snapshots_removed: 0,
+            },
+        };
 
-        // Any snapshot for an instance the engine no longer holds is stale:
-        // the tombstone was just purged, or an earlier pass purged it and
-        // failed to delete the file, or a FLUSH_ALL cleared the engine.
+        if let Some(metrics) = &self.metrics {
+            metrics.tombstones_purged_total.inc_by(result.purged as f64);
+        }
+        if result.purged > 0 || result.snapshots_removed > 0 {
+            tracing::info!(
+                "Tombstone sweep: purged {} tombstones, removed {} snapshots",
+                result.purged,
+                result.snapshots_removed
+            );
+        }
+        result
+    }
+
+    /// Primary/standalone sweep. The snapshot index drops expired tombstones
+    /// (and any snapshot whose instance the engine no longer holds) *before*
+    /// memory does: if the index write fails the tombstones stay, so an id is
+    /// never reusable now yet resurrected from its snapshot after a restart.
+    /// A crash between the two steps leaves exactly the purged state.
+    fn sweep_with_store(
+        &self,
+        store: &SnapshotStore,
+        gate: &parking_lot::Mutex<()>,
+        cutoff: i64,
+    ) -> SweepResult {
+        // Like compaction: never rewrite the store once the WAL has detached
+        // (the data dir may have been restored under a running server).
+        if let Err(e) = self.engine.wal().check_writable() {
+            tracing::warn!("Tombstone sweep skipped: {}", e);
+            return SweepResult::default();
+        }
+
+        // Nothing to do (the usual case): don't take the compaction gate,
+        // which would block COMPACT, SNAPSHOT_INSTANCE and BACKUP_BEGIN.
+        if self.engine.expired_tombstones(cutoff).is_empty() && self.doomed(store, &[]).is_empty() {
+            return SweepResult::default();
+        }
+
+        let _held = gate.lock();
+        let expired = self.engine.expired_tombstones(cutoff);
+        let doomed = self.doomed(store, &expired);
+
         // One batched delete keeps a mass expiry to a single index write
         // while the compaction gate is held.
         let mut snapshots_removed = 0;
-        if let Some(store) = &self.store {
-            let orphans: Vec<String> = store
-                .list_snapshots()
-                .into_iter()
-                .filter(|meta| !self.engine.contains_instance(&meta.instance_id))
-                .map(|meta| meta.snapshot_id)
-                .collect();
-            if !orphans.is_empty() {
-                match store.delete_snapshots(&orphans) {
-                    Ok(removed) => snapshots_removed = removed,
-                    Err(e) => tracing::warn!(
-                        "Tombstone sweep: failed to write snapshot index while deleting {} stale snapshots (retried next sweep): {}",
-                        orphans.len(),
+        if !doomed.is_empty() {
+            match store.delete_snapshots(&doomed) {
+                Ok(removed) => snapshots_removed = removed,
+                Err(e) => {
+                    tracing::warn!(
+                        "Tombstone sweep: failed to write snapshot index while deleting {} snapshots; \
+                         keeping {} expired tombstones until the next sweep: {}",
+                        doomed.len(),
+                        expired.len(),
                         e
-                    ),
+                    );
+                    return SweepResult::default();
                 }
             }
         }
 
-        if let Some(metrics) = &self.metrics {
-            metrics.tombstones_purged_total.inc_by(purged as f64);
-        }
-        if purged > 0 || snapshots_removed > 0 {
-            tracing::info!(
-                "Tombstone sweep: purged {} tombstones, removed {} snapshots",
-                purged,
-                snapshots_removed
-            );
-        }
-
         SweepResult {
-            purged,
+            purged: self.engine.purge_tombstone_ids(&expired, cutoff),
             snapshots_removed,
         }
+    }
+
+    /// Snapshot ids to delete: those of `expired` tombstones, and any whose
+    /// instance the engine no longer holds (an earlier sweep purged it and
+    /// failed to delete the file, or a FLUSH_ALL cleared the engine).
+    fn doomed(&self, store: &SnapshotStore, expired: &[String]) -> Vec<String> {
+        let expired: std::collections::HashSet<&str> = expired.iter().map(String::as_str).collect();
+        store
+            .list_snapshots()
+            .into_iter()
+            .filter(|meta| {
+                expired.contains(meta.instance_id.as_str())
+                    || !self.engine.contains_instance(&meta.instance_id)
+            })
+            .map(|meta| meta.snapshot_id)
+            .collect()
     }
 
     /// Sweeps every [`SWEEP_INTERVAL`] until `shutdown` fires.
@@ -460,5 +505,95 @@ mod tests {
             .await
             .expect("run did not stop after shutdown")
             .unwrap();
+    }
+
+    /// Replaces snapshots/index.json with a non-empty directory so the index
+    /// cannot be rewritten (a stand-in for ENOSPC/EIO). Returns an undo.
+    fn block_index(dir: &Path) -> impl FnOnce() {
+        let index = dir.join("snapshots/index.json");
+        let bytes = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("blocker"), b"x").unwrap();
+        move || {
+            std::fs::remove_dir_all(&index).unwrap();
+            std::fs::write(&index, bytes).unwrap();
+        }
+    }
+
+    /// If the snapshot index cannot be written, the tombstone stays in
+    /// memory: purging it would let the id be reused now, while a restart
+    /// would bring the tombstone back from its snapshot.
+    #[test]
+    fn failed_index_write_keeps_tombstone_in_memory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (engine, store, at) = tombstone_with_snapshot(tmp.path());
+        let sweeper = sweeper(&engine, &store, 1);
+
+        let unblock = block_index(tmp.path());
+        assert_eq!(sweeper.sweep_once(at + 1001), SweepResult::default());
+        assert!(
+            engine.contains_instance("a"),
+            "purged with its snapshot still indexed"
+        );
+        assert!(store.get_snapshot_meta("a").is_some());
+
+        unblock();
+        assert_eq!(
+            sweeper.sweep_once(at + 1001),
+            SweepResult {
+                purged: 1,
+                snapshots_removed: 1
+            }
+        );
+        assert!(!engine.contains_instance("a"));
+        assert!(reopen(tmp.path()).get_instance("a").is_err());
+    }
+
+    /// Once the WAL has detached (its directory was replaced under a running
+    /// server), the sweeper must not rewrite the snapshot store, as
+    /// compaction and SNAPSHOT_INSTANCE already refuse to.
+    #[test]
+    fn sweep_leaves_store_alone_when_wal_detached() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (engine, store, at) = tombstone_with_snapshot(tmp.path());
+        let index_before = std::fs::read(tmp.path().join("snapshots/index.json")).unwrap();
+
+        let wal_dir = tmp.path().join("wal");
+        std::fs::remove_dir_all(&wal_dir).unwrap();
+        std::fs::create_dir(&wal_dir).unwrap();
+
+        assert_eq!(
+            sweeper(&engine, &store, 1).sweep_once(at + 1001),
+            SweepResult::default()
+        );
+        assert!(store.get_snapshot_meta("a").is_some());
+        assert_eq!(
+            std::fs::read(tmp.path().join("snapshots/index.json")).unwrap(),
+            index_before
+        );
+    }
+
+    /// A sweep with nothing to purge must not take the compaction gate:
+    /// it would block COMPACT, SNAPSHOT_INSTANCE and BACKUP_BEGIN every
+    /// minute for nothing.
+    #[test]
+    fn idle_sweep_does_not_take_the_gate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (engine, store, at) = tombstone_with_snapshot(tmp.path());
+        let gate = Arc::new(parking_lot::Mutex::new(()));
+        let sweeper =
+            Arc::new(TombstoneSweeper::new(engine, 1).with_snapshot_store(store, gate.clone()));
+
+        let held = gate.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = sweeper.clone();
+        std::thread::spawn(move || tx.send(s.sweep_once(at + 999)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(
+            result.expect("an idle sweep waited for the compaction gate"),
+            SweepResult::default()
+        );
     }
 }

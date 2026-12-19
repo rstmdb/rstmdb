@@ -1375,33 +1375,42 @@ impl StateMachineEngine {
         self.instances.contains_key(instance_id)
     }
 
-    /// Remove tombstones whose `deleted_at <= cutoff_ms`, along with their
-    /// idempotency cache entries. Returns the number removed.
-    ///
-    /// Candidates are collected without the write gate; the gate is taken
-    /// exclusively only when there is something to purge, and each candidate
-    /// is re-checked atomically inside `remove_if` (it may have been
-    /// re-created since).
-    pub fn purge_tombstones(&self, cutoff_ms: i64) -> usize {
-        let candidates: Vec<String> = self
-            .instances
+    /// Ids of tombstones whose `deleted_at <= cutoff_ms`. Scans without the
+    /// write gate; callers re-check through [`Self::purge_tombstone_ids`].
+    pub fn expired_tombstones(&self, cutoff_ms: i64) -> Vec<String> {
+        self.instances
             .iter()
             .filter(|e| tombstone_expired(&e.value().read(), cutoff_ms))
             .map(|e| e.key().clone())
-            .collect();
-        if candidates.is_empty() {
+            .collect()
+    }
+
+    /// Remove tombstones whose `deleted_at <= cutoff_ms`, along with their
+    /// idempotency cache entries. Returns the number removed.
+    pub fn purge_tombstones(&self, cutoff_ms: i64) -> usize {
+        self.purge_tombstone_ids(&self.expired_tombstones(cutoff_ms), cutoff_ms)
+    }
+
+    /// Removes those of `ids` that are still tombstones expired at
+    /// `cutoff_ms`, with their idempotency cache entries. Returns the number
+    /// removed.
+    ///
+    /// The write gate is taken exclusively only when there is something to
+    /// purge, and each id is re-checked atomically inside `remove_if` (it may
+    /// have been re-created since).
+    pub fn purge_tombstone_ids(&self, ids: &[String], cutoff_ms: i64) -> usize {
+        if ids.is_empty() {
             return 0;
         }
-
         let _gate = self.write_gate.write();
         let mut removed = 0;
-        for id in candidates {
+        for id in ids {
             let gone = self
                 .instances
-                .remove_if(&id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
+                .remove_if(id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
                 .is_some();
             if gone {
-                self.idempotency_cache.remove(&id);
+                self.idempotency_cache.remove(id);
                 removed += 1;
             }
         }
