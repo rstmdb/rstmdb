@@ -66,6 +66,13 @@ pub enum ReplicationMessage {
         /// sequence); such acks can't advance the offset barrier.
         #[serde(default)]
         applied_offset: u64,
+        /// Primary WAL offset of the replica's persisted cursor: where it
+        /// resumes after a crash, which can be behind `applied_offset`. The
+        /// primary keeps WAL history from here for the replica. `None` from
+        /// replicas that do not report it (their floor follows
+        /// `applied_offset`); `Some(0)` when nothing is persisted yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persisted_offset: Option<u64>,
     },
 
     /// Primary → Replica: periodic heartbeat with current sequence for lag calculation.
@@ -188,6 +195,7 @@ mod tests {
         let msg = ReplicationMessage::ReplicateAck {
             sequence: 99,
             applied_offset: 1099511628123,
+            persisted_offset: Some(1099511628000),
         };
         let bytes = msg.to_bytes().unwrap();
         let parsed = ReplicationMessage::from_bytes(&bytes).unwrap();
@@ -195,9 +203,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 99);
                 assert_eq!(applied_offset, 1099511628123);
+                assert_eq!(persisted_offset, Some(1099511628000));
             }
             _ => panic!("unexpected message type"),
         }
@@ -212,9 +222,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 7);
                 assert_eq!(applied_offset, 0);
+                assert_eq!(persisted_offset, None);
             }
             _ => panic!("unexpected message type"),
         }

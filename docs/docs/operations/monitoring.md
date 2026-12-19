@@ -48,6 +48,8 @@ curl http://localhost:9090/metrics
 | `rstmdb_instances_by_state{machine,state}` | Gauge | Instances by machine and state |
 | `rstmdb_events_applied_total{machine}` | Counter | Events applied by machine |
 | `rstmdb_transitions_total{machine,from,to}` | Counter | Transitions by machine and states |
+| `rstmdb_tombstones` | Gauge | Deleted instances (tombstones) currently held in memory, waiting for the retention sweep |
+| `rstmdb_tombstones_purged_total` | Counter | Tombstones purged by the retention sweep (see `storage.tombstone_retention_secs`) |
 
 ### WAL Metrics
 
@@ -79,6 +81,7 @@ Emitted only when the server has `replication.role` set to `primary` or `replica
 | `rstmdb_replication_slow_replica_disconnects_total` | Counter | primary | Replicas dropped because their fan-out channel filled |
 | `rstmdb_replication_replica_lag_entries{replica_id}` | GaugeVec | primary | Per-replica lag (entries) from the primary's view |
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}` | GaugeVec | primary | Per-replica last-ACKed WAL sequence |
+| `rstmdb_replication_compaction_floor_offset` | Gauge | primary | WAL offset of the slowest connected replica (or recently disconnected one, within `disconnect_retention_secs`), as read by the last compaction pass; compaction keeps segments from there on (0 when there was none) |
 | `rstmdb_replication_lag_entries` | Gauge | replica | Entries this replica is behind the primary |
 | `rstmdb_replication_lag_seconds` | Gauge | replica | Time lag versus the primary's latest write |
 

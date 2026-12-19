@@ -532,6 +532,46 @@ async fn primary_rejects_cursor_ahead_of_head() {
     assert!(probe.entries.is_empty());
 }
 
+/// A no-cursor replica whose sequence is ahead of the primary's head (the
+/// primary lost its tail, or the replica has another history) is refused.
+#[tokio::test]
+async fn primary_rejects_sequence_ahead_of_head() {
+    let primary = spawn_primary(4096).await;
+    write_entries(&primary);
+    let primary_last = last_seq(&primary.engine);
+
+    let probe = probe_replication_stream_from(
+        primary.addr,
+        None,
+        primary_last + 10,
+        0,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(probe.sync_ok, Some(false));
+    assert_eq!(probe.sync_code.as_deref(), Some("CURSOR_AHEAD_OF_PRIMARY"));
+    assert!(probe.sync_error.is_some());
+    assert!(probe.entries.is_empty());
+}
+
+#[tokio::test]
+async fn sequence_equal_to_head_is_accepted() {
+    let primary = spawn_primary(4096).await;
+    write_entries(&primary);
+    let primary_last = last_seq(&primary.engine);
+
+    let probe = probe_replication_stream_from(
+        primary.addr,
+        None,
+        primary_last,
+        0,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(probe.sync_ok, Some(true));
+    assert_eq!(probe.sync_code, None);
+}
+
 /// `latest_offset()` is where the next record will be written, so no record
 /// exists there yet: a resume offset equal to it is as foreign as one past
 /// it. Accepting it would make the replica drop the next write as a
@@ -655,6 +695,7 @@ async fn replica_seeded_from_primary_backup_recovers_snapshots() {
         &cluster.primary.engine,
         &store,
         rstmdb_server::compaction::SnapshotMode::Changed,
+        || None,
     )
     .unwrap();
     assert!(pass.segments_deleted >= 1, "compaction must delete history");

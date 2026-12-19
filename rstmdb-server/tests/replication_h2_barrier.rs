@@ -463,6 +463,7 @@ async fn send_ack<W: AsyncWriteExt + Unpin>(
     let ack = ReplicationMessage::ReplicateAck {
         sequence,
         applied_offset,
+        persisted_offset: None,
     };
     wr.write_all(&Encoder::encode_raw(&ack.to_bytes().unwrap()))
         .await

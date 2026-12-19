@@ -142,6 +142,7 @@ replication:
 | `tls_enabled`                | replica    | false      | Connect to primary over TLS                                          |
 | `tls_ca_path`                | replica    | —          | Custom CA for verifying the primary's cert                           |
 | `tls_insecure`               | replica    | false      | Skip TLS verification (development only)                             |
+| `disconnect_retention_secs`  | primary    | 300        | How long a disconnected replica's position still holds back compaction (0 = release at once, at most 604800 = 7 days) |
 
 ### Environment Variables
 
@@ -163,6 +164,7 @@ replication:
 | `RSTMDB_REPL_TLS_ENABLED`             | `replication.tls_enabled`               |
 | `RSTMDB_REPL_TLS_CA`                  | `replication.tls_ca_path`               |
 | `RSTMDB_REPL_TLS_INSECURE`            | `replication.tls_insecure`              |
+| `RSTMDB_REPL_DISCONNECT_RETENTION_SECS` | `replication.disconnect_retention_secs` |
 
 ## Async vs Sync Mode
 
@@ -275,6 +277,16 @@ Catching up a replica from an empty WAL involves sending the entire primary WAL 
 Once the primary has compacted its WAL, seeding from a backup is the only way to add a replica: a replica with an empty data directory asks for the start of the log, which no longer exists, and is refused with `OFFSET_TOO_OLD`.
 :::
 
+## Compaction and replicas
+
+The primary tracks, for each connected replica, the position its cursor last reached on disk (reported with its ACKs), including replicas still catching up. That is where the replica resumes after a crash, so it can trail the entries the replica has acknowledged by up to 1000 entries or 1 second. Replicas from older versions do not report it; for them the primary uses the last acknowledged position. Compaction (automatic or `COMPACT`) never deletes a segment the slowest connected replica still has to read, so a replica that is connected but lagging keeps its place.
+
+A replica that connects without a cursor (offset 0) and has not persisted a cursor yet holds the floor at 0: nothing is compacted while it stays connected. The floor moves once the replica persists its cursor.
+
+When a replica disconnects, the primary keeps that position for `disconnect_retention_secs` (default 300, that is 5 minutes), so a network blip or a restart does not cost it its segments. While that window runs, the compaction warning names the replica with a `(disconnected, expires in Ns)` suffix. A reconnecting replica is tracked as a new connection; the old position simply expires. After the window, the primary no longer holds segments for the replica until it reconnects. If a compaction pass runs then and deletes the replica's position, the primary refuses it with `OFFSET_TOO_OLD` and the replica halts (see the next section), and must be restored from a backup. Set `disconnect_retention_secs: 0` to release a replica's position as soon as its connection ends. One exception: a replica that was fully caught up, whose position is exactly the last entry compaction deleted, is still accepted, because `wal/compaction_marker.json` on the primary records that entry.
+
+Because a lagging replica holds segments on the primary's disk, a replica that stays connected but falls far behind makes the primary's WAL grow. Watch `rstmdb_replication_compaction_floor_offset`, the position the last compaction pass had to keep, and the per-replica lag gauges. When a replica holds segments back, the primary logs a warning naming that replica. A replica that stops reading entirely is disconnected (see [Backpressure & Slow Replicas](#backpressure--slow-replicas)) and stops holding segments at once: the `disconnect_retention_secs` window covers connections that end on their own, not a replica the primary drops as slow or because a write to it timed out. Otherwise a stuck replica that keeps reconnecting would hold segments forever.
+
 ## Replica fell behind compacted history
 
 The primary compacts its WAL, so a replica that was disconnected for long enough may ask for history that no longer exists. The primary then refuses the connection with the code `OFFSET_TOO_OLD`. This only happens to a replica that was disconnected while the primary compacted, or to a brand-new replica that connects after compaction has removed the start of the log.
@@ -297,11 +309,13 @@ To recover:
 2. Empty the replica's `storage.data_dir`, then restore a recent primary backup (snapshots + WAL) into it. The replica loads the snapshots, replays the WAL tail, and then catches up from the primary. Emptying the directory without restoring does not work: an empty replica asks for the start of the log, which the primary has compacted away, and is refused again.
 3. Start the replica.
 
-Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
+Replicas keep a cursor in `wal/replication_cursor.json` so they can resume from the right primary offset after a restart. A replica that shut down fully caught up can resume even after the primary compacted away the segment holding its last entry; `wal/compaction_marker.json` on the primary records that entry. The cursor is specific to one replica's WAL and to one primary. Do not copy it, or a data directory that contains it, from one replica to another.
 
 If the cursor file exists but is corrupt, or names a record that the replica's local WAL does not hold, the replica halts at startup the same way instead of falling back to the approximate sequence check, which could skip entries. Rebuild it as described above.
 
 If a replica's cursor points at or past the primary's WAL head, the primary refuses it with the code `CURSOR_AHEAD_OF_PRIMARY` and the replica halts the same way. This means the cursor was recorded against a different primary, usually the old primary before a failover. Check that the replica's `replication.upstream` names the right primary, then stop the replica, delete `wal/replication_cursor.json` from its data directory, and start it again.
+
+The primary applies the same check to a replica with no cursor file: if the replica's last sequence is greater than the primary's last sequence, the primary refuses it with `CURSOR_AHEAD_OF_PRIMARY`, because streaming only entries newer than the replica's sequence would silently drop the primary's new writes. If the primary lost data (for example a crash that lost an unsynced WAL tail), restore the replica from a primary backup rather than deleting anything. Deleting the cursor file is only for a deliberate failover to a different primary.
 
 When upgrading, upgrade the primary before the replicas. An older primary does not send these codes, so an upgraded replica cannot halt on them.
 
@@ -317,6 +331,7 @@ When upgrading, upgrade the primary before the replicas. An older primary does n
 | `rstmdb_replication_sync_timeouts_total`                           | Counter  | primary    |
 | `rstmdb_replication_replica_lag_entries{replica_id}`               | GaugeVec | primary    |
 | `rstmdb_replication_replica_last_acked_sequence{replica_id}`       | GaugeVec | primary    |
+| `rstmdb_replication_compaction_floor_offset`                       | Gauge    | primary    |
 | `rstmdb_replication_lag_entries`                                   | Gauge    | replica    |
 | `rstmdb_replication_lag_seconds`                                   | Gauge    | replica    |
 | `rstmdb_replication_halted`                                        | Gauge    | replica    |
@@ -387,6 +402,8 @@ To reset a replicated cluster, stop all nodes, delete each node's `data_dir`, an
 - **Split-brain risk during partition** — if the old primary is alive but unreachable from the replicas, promoting a replica without fencing the old primary produces two writers. Both accept writes and diverge. Always fence first.
 - **No partial replication** — every replica mirrors the entire dataset; no per-machine sharding.
 - **`FLUSH_ALL` is not available with replication** — the operation is not replicated, so it would clear the primary while leaving replicas holding the old data (silent divergence). The server therefore **refuses to start** if `storage.allow_flush_all: true` is combined with any replication role. See [`FLUSH_ALL` and replication](#flush_all-and-replication) below.
+- **Tombstone retention on replicas** — each replica runs its own [tombstone retention](../concepts/instances#tombstone-retention) sweep, but purges memory only; snapshot files belong to the primary. A delete in the WAL carries the primary's delete time, so a replica's tombstones expire when the primary's do, also after the replica restarts and replays them from its WAL (deletes written by earlier versions carry no time and get the replay time). Purging does not shrink a replica's disk either: replicas do not compact their WAL (issue #27).
+- **Tombstone settings must match** — use the same `storage.allow_instance_recreate` and `storage.tombstone_retention_secs` on every node. Retention is derived from each node's own settings: a replica left at defaults while the primary sets `allow_instance_recreate: false` purges tombstones after 24 hours, so once it is promoted, deleted IDs can be reused.
 
 See the [roadmap](../roadmap) for the planned failover work (Phase 2 hooks, Phase 3 Raft).
 
