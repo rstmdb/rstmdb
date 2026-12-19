@@ -1420,7 +1420,7 @@ impl StateMachineEngine {
     /// removed.
     ///
     /// The write gate is taken exclusively, and only in batches of
-    /// [`PURGE_BATCH`] ids, so a mass expiry pauses client writes and
+    /// 1024 ids, so a mass expiry pauses client writes and
     /// replication apply briefly and repeatedly rather than for the whole
     /// purge. Each id is re-checked atomically inside `remove_if` (it may
     /// have been re-created since).
