@@ -30,7 +30,9 @@ impl ReplicationCursor {
         wal_dir.join(Self::FILE_NAME)
     }
 
-    /// Ok(None) when missing; Ok(None) + warn! when unreadable/corrupt.
+    /// Ok(None) when missing. A file that exists but cannot be read or
+    /// parsed is an error (`InvalidData` when corrupt), never treated as
+    /// missing: the caller must not silently drop to the sequence path.
     pub fn load(wal_dir: &Path) -> std::io::Result<Option<Self>> {
         let path = Self::path(wal_dir);
         let bytes = match fs::read(&path) {
@@ -38,17 +40,12 @@ impl ReplicationCursor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(c) => Ok(Some(c)),
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "ignoring corrupt replication cursor file"
-                );
-                Ok(None)
-            }
-        }
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt replication cursor {}: {}", path.display(), e),
+            )
+        })
     }
 
     /// Atomic: temp file, fsync, rename, fsync dir.
@@ -143,10 +140,11 @@ mod tests {
     }
 
     #[test]
-    fn load_corrupt_cursor_is_none() {
+    fn load_corrupt_cursor_is_error() {
         let dir = TempDir::new().unwrap();
         fs::write(ReplicationCursor::path(dir.path()), b"{\"primary_offset\":").unwrap();
-        assert_eq!(ReplicationCursor::load(dir.path()).unwrap(), None);
+        let err = ReplicationCursor::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

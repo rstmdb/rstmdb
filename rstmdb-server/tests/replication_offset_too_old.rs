@@ -406,6 +406,53 @@ async fn replica_halts_on_offset_too_old() {
     cluster.shutdown();
 }
 
+/// A replica with a persisted cursor whose history was compacted halts on
+/// the exact offset check, not the sequence fallback.
+#[tokio::test]
+async fn replica_with_cursor_halts_on_offset_too_old() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+
+    let dir = TempDir::new().unwrap();
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, dir.path(), None).await);
+    converge_exactly(&cluster).await;
+    stop_replica(&mut cluster).await;
+    let cursor = ReplicationCursor::load(dir.path())
+        .unwrap()
+        .expect("clean shutdown must persist the replica cursor");
+
+    write_more(&cluster.primary, "d", 300);
+    compact(&cluster.primary);
+    let earliest = cluster
+        .primary
+        .engine
+        .wal()
+        .segment_ids()
+        .first()
+        .copied()
+        .unwrap();
+    assert!(WalOffset::from_u64(cursor.primary_offset).segment_id() < earliest);
+
+    let replica = spawn_replica_on(addr, dir.path(), None).await;
+    let reason = wait_halted(&replica).await;
+    assert!(reason.contains("OFFSET_TOO_OLD"), "reason: {reason}");
+    assert!(
+        reason.contains(&format!("WAL offset {}", cursor.primary_offset)),
+        "must be refused by the offset check: {reason}"
+    );
+    assert_eq!(last_seq(&replica.engine), 301, "nothing may be applied");
+    assert_eq!(cluster.primary.manager.connected_replica_count(), 0);
+    replica.stop().await;
+
+    cluster.shutdown();
+}
+
 /// Waits up to 5 s for the replica client to halt and returns the reason.
 async fn wait_halted(replica: &ReplicaNode) -> String {
     let start = Instant::now();
@@ -525,6 +572,42 @@ async fn sequence_equal_to_head_is_accepted() {
     assert_eq!(probe.sync_code, None);
 }
 
+/// `latest_offset()` is where the next record will be written, so no record
+/// exists there yet: a resume offset equal to it is as foreign as one past
+/// it. Accepting it would make the replica drop the next write as a
+/// duplicate.
+#[tokio::test]
+async fn primary_rejects_cursor_equal_to_head() {
+    let primary = spawn_primary(4 * 1024 * 1024).await;
+    write_entries(&primary);
+    let wal = primary.engine.wal();
+    let head = wal.latest_offset().unwrap().as_u64();
+    assert!(wal
+        .read_from(WalOffset::from_u64(head), None)
+        .unwrap()
+        .is_empty());
+
+    let probe = probe_replication_stream_from(
+        primary.addr,
+        None,
+        last_seq(&primary.engine),
+        head,
+        Duration::from_millis(500),
+    )
+    .await;
+
+    write_more(&primary, "next", 1);
+    let next = wal.read_from(WalOffset::from_u64(head), None).unwrap();
+    assert_eq!(
+        next.first().unwrap().1.as_u64(),
+        head,
+        "next write lands at head"
+    );
+
+    assert_eq!(probe.sync_ok, Some(false));
+    assert_eq!(probe.sync_code.as_deref(), Some("CURSOR_AHEAD_OF_PRIMARY"));
+}
+
 /// A replica re-pointed at a new primary with a cursor from the old one,
 /// beyond the new primary's head, halts instead of dropping the new
 /// primary's writes as duplicates.
@@ -571,5 +654,91 @@ async fn replica_halts_when_cursor_ahead_of_primary() {
     replica.stop().await;
 
     let _ = other.shutdown_tx.send(());
+    cluster.shutdown();
+}
+
+/// Copies the regular files of `src` into `dst` (a backup restore stand-in).
+fn copy_dir_files(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// The documented recovery for `OFFSET_TOO_OLD`: restore a primary backup
+/// (snapshots + compacted WAL) into the replica's data dir. The replica must
+/// recover the snapshotted state, not just the WAL tail, and then catch up.
+#[tokio::test]
+async fn replica_seeded_from_primary_backup_recovers_snapshots() {
+    let mut cluster = Cluster {
+        primary: spawn_primary(4096).await,
+        replicas: Vec::new(),
+    };
+    let addr = cluster.primary.addr;
+    write_entries(&cluster.primary);
+    // Move every instance past its create so compaction can drop the creates.
+    for i in 0..300 {
+        cluster
+            .primary
+            .engine
+            .apply_event(&format!("c-{i}"), "PAY", json!({}), None, None, None, None)
+            .unwrap();
+    }
+
+    // Primary backup: snapshot everything, compact, copy snapshots + WAL.
+    let primary_snaps = TempDir::new().unwrap();
+    let store = rstmdb_storage::SnapshotStore::open(primary_snaps.path()).unwrap();
+    let pass = rstmdb_server::compaction::snapshot_and_compact(
+        &cluster.primary.engine,
+        &store,
+        rstmdb_server::compaction::SnapshotMode::Changed,
+        || None,
+    )
+    .unwrap();
+    assert!(pass.segments_deleted >= 1, "compaction must delete history");
+
+    let data = TempDir::new().unwrap();
+    let wal_dir = data.path().join("wal");
+    let snap_dir = data.path().join("snapshots");
+    copy_dir_files(cluster.primary._wal_dir.path(), &wal_dir);
+    copy_dir_files(primary_snaps.path(), &snap_dir);
+
+    write_more(&cluster.primary, "after", 20);
+
+    cluster.replicas.push(
+        Cluster::spawn_replica_with(
+            addr,
+            ReplicaOpts {
+                wal_dir: Some(wal_dir.clone()),
+                snapshots_dir: Some(snap_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    converge_exactly(&cluster).await;
+    assert!(cluster.replicas[0].client.halted().is_none());
+    assert_eq!(cluster.replicas[0].engine.instance_count(), 320);
+
+    // Restart on the same data dir: snapshots + local WAL still recover.
+    stop_replica(&mut cluster).await;
+    write_more(&cluster.primary, "later", 5);
+    cluster.replicas.push(
+        Cluster::spawn_replica_with(
+            addr,
+            ReplicaOpts {
+                wal_dir: Some(wal_dir),
+                snapshots_dir: Some(snap_dir),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    converge_exactly(&cluster).await;
+    assert_eq!(cluster.replicas[0].engine.instance_count(), 325);
+
     cluster.shutdown();
 }

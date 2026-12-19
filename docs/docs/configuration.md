@@ -293,7 +293,7 @@ storage:
 
 ### never
 
-Never explicitly sync. Relies on OS buffering.
+Never explicitly sync, except once when a full WAL segment is sealed. Relies on OS buffering.
 
 ```yaml
 storage:

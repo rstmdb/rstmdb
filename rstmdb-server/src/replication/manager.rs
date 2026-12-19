@@ -339,10 +339,12 @@ impl ReplicationManager {
             self.next_replica_id.fetch_add(1, Ordering::Relaxed)
         );
 
-        // Refuse a resume offset past our WAL head. The replica's cursor was
-        // recorded against a different primary (typically the old primary
+        // Refuse a resume offset at or past our WAL head. `latest_offset()` is
+        // where the next record goes, so no record exists there, while a
+        // replica's cursor is the start of a record it consumed. Such a cursor
+        // was recorded against a different primary (typically the old primary
         // before a failover); offsets are not comparable across primaries, and
-        // streaming from it would make the replica drop our writes below that
+        // streaming from it would make the replica drop our writes up to that
         // offset as duplicates.
         let head = self
             .engine
@@ -350,9 +352,9 @@ impl ReplicationManager {
             .latest_offset()
             .map(|o| o.as_u64())
             .unwrap_or(0);
-        if last_primary_offset > 0 && last_primary_offset > head {
+        if last_primary_offset > 0 && last_primary_offset >= head {
             tracing::warn!(
-                "Rejecting replica {}: resume offset {} is past this primary's WAL head {} \
+                "Rejecting replica {}: resume offset {} is at or past this primary's WAL head {} \
                  (cursor from a different primary?)",
                 replica_id,
                 last_primary_offset,
@@ -362,7 +364,7 @@ impl ReplicationManager {
                 ok: false,
                 primary_sequence,
                 error: Some(format!(
-                    "replica resume offset {} is past this primary's WAL head {}; \
+                    "replica resume offset {} is at or past this primary's WAL head {}; \
                      the replica's cursor was recorded against a different primary",
                     last_primary_offset, head
                 )),
@@ -1153,8 +1155,10 @@ mod tests {
         ReplicationManager::new(config, engine, rx, metrics, None)
     }
 
-    /// Compaction landing after the start position was validated but before
-    /// the WAL read must not let the read silently begin at a later segment.
+    /// Compaction landing between the WAL read and the start-position check
+    /// must fail the catch-up: had it landed just before the read, the read
+    /// would have silently begun at a later segment, and only the check that
+    /// follows the read can tell.
     #[tokio::test]
     async fn catchup_read_fails_when_compaction_races_offset_path() {
         let dir = tempfile::TempDir::new().unwrap();
