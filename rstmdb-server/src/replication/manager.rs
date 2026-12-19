@@ -464,9 +464,11 @@ impl ReplicationManager {
         // Pin compaction below this replica from now until this handler
         // returns — through catch-up, gap-fill and live streaming, and
         // regardless of whether the tailer evicts it from the fan-out map —
-        // then for `disconnect_retention_secs` at its last acked offset.
+        // then for `disconnect_retention_secs` at its last acked offset —
+        // unless this primary drops the replica as stuck (eviction or a timed
+        // out write), which releases it at once.
         // Only accepted handshakes get here, so rejected replicas pin nothing.
-        let _floor = self.register_floor(&replica_id, last_acked_offset.clone());
+        let mut floor = self.register_floor(&replica_id, last_acked_offset.clone());
 
         // Send sync response
         let resp = ReplicationMessage::ReplicateSyncResponse {
@@ -477,6 +479,7 @@ impl ReplicationManager {
         };
         if let Err(e) = self.send_message_timed(&mut stream, &resp).await {
             self.log_write_failure(&replica_id, "sync response", &e);
+            floor.release_if_timed_out(&e);
             return;
         }
 
@@ -540,6 +543,7 @@ impl ReplicationManager {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Replica {} catch-up failed: {}", replica_id, e);
+                floor.release_if_timed_out(&e);
                 // Abort the reader rather than waiting for EOF: a peer that
                 // stopped reading may never close its side, and this handler
                 // (and its compaction-floor registration) must end now.
@@ -585,6 +589,7 @@ impl ReplicationManager {
             .await
         {
             tracing::warn!("Replica {} gap-fill failed: {}", replica_id, e);
+            floor.release_if_timed_out(&e);
             self.replicas.remove(&replica_id);
             let _ = tokio::time::timeout(self.write_timeout(), write_half.shutdown()).await;
             reader_handle.abort();
@@ -599,8 +604,10 @@ impl ReplicationManager {
         // Spawn writer task: sends entries from channel to replica. Every write
         // is bounded by `write_timeout`: a peer that keeps its TCP connection
         // open but stops reading would otherwise park this task forever.
+        // Returns true when it stopped on a timed-out write.
         let mut writer_handle = tokio::spawn(async move {
             let timeout = mgr.write_timeout();
+            let mut timed_out = false;
             // Heartbeat interval
             let mut heartbeat_interval = tokio::time::interval(mgr.config.heartbeat_interval());
 
@@ -615,6 +622,7 @@ impl ReplicationManager {
                             let frame = Encoder::encode_raw(&bytes);
                             if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
                                 mgr.log_write_failure(&writer_replica_id, "live entry", &e);
+                                timed_out = e.kind() == std::io::ErrorKind::TimedOut;
                                 break;
                             }
                         }
@@ -640,6 +648,7 @@ impl ReplicationManager {
                         let frame = Encoder::encode_raw(&bytes);
                         if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
                             mgr.log_write_failure(&writer_replica_id, "heartbeat", &e);
+                            timed_out = e.kind() == std::io::ErrorKind::TimedOut;
                             break;
                         }
                     }
@@ -649,6 +658,7 @@ impl ReplicationManager {
             // Ensure the TCP stream is closed so the replica detects disconnect
             // and enters its reconnect loop instead of blocking on read().
             let _ = tokio::time::timeout(timeout, write_half.shutdown()).await;
+            timed_out
         });
 
         // Wait for either task to finish, or for the tailer to evict this
@@ -657,10 +667,15 @@ impl ReplicationManager {
         // channel; don't wait for it.
         let mut reader_handle = reader_handle;
         tokio::select! {
-            _ = &mut writer_handle => {},
+            res = &mut writer_handle => {
+                if matches!(res, Ok(true)) {
+                    floor.release_on_drop();
+                }
+            },
             _ = &mut reader_handle => {},
             _ = &mut evict_rx => {
                 tracing::warn!("Replica {} evicted; closing its connection", replica_id);
+                floor.release_on_drop();
             },
         }
         // Whichever branch fired, the connection is over: stop both tasks so
@@ -940,8 +955,7 @@ impl ReplicationManager {
     /// ` (disconnected, expires in Ns)` suffix. Prunes expired entries.
     pub fn compaction_floor_holder(&self) -> Option<(String, u64)> {
         let now = std::time::Instant::now();
-        self.replica_floors
-            .retain(|_, e| e.expires_at.is_none_or(|at| at > now));
+        self.prune_expired_floors(now);
         self.replica_floors
             .iter()
             .map(|r| {
@@ -981,6 +995,9 @@ impl ReplicationManager {
         replica_id: &str,
         acked_offset: Arc<AtomicU64>,
     ) -> FloorRegistration {
+        // Prune here too: with auto-compaction off nothing else reads the
+        // registry, and every reconnect adds an entry under a new id.
+        self.prune_expired_floors(std::time::Instant::now());
         self.replica_floors.insert(
             replica_id.to_string(),
             FloorEntry {
@@ -991,7 +1008,14 @@ impl ReplicationManager {
         FloorRegistration {
             manager: self.clone(),
             replica_id: replica_id.to_string(),
+            retain: true,
         }
+    }
+
+    /// Drops retained floors whose window has passed.
+    fn prune_expired_floors(&self, now: std::time::Instant) {
+        self.replica_floors
+            .retain(|_, e| e.expires_at.is_none_or(|at| at > now));
     }
 
     /// Returns the number of connected replicas.
@@ -1047,15 +1071,36 @@ impl ReplicationManager {
 /// offset is frozen and keeps holding the floor for the configured retention
 /// window, or is removed at once when that window is 0. A reconnect registers
 /// a new entry under its new id; the retained one simply expires.
+///
+/// The window is for connections that end on their own (a network blip, a
+/// replica restart). A connection this primary drops because the replica is
+/// stuck releases at once: such a replica keeps reconnecting at the same
+/// position, and retaining each attempt would pin the floor forever.
 struct FloorRegistration {
     manager: Arc<ReplicationManager>,
     replica_id: String,
+    /// Keep the position for the retention window after the drop.
+    retain: bool,
+}
+
+impl FloorRegistration {
+    /// Releases the floor at once when the guard drops, without retention.
+    fn release_on_drop(&mut self) {
+        self.retain = false;
+    }
+
+    /// [`Self::release_on_drop`] if `e` is a timed-out write (a stuck peer).
+    fn release_if_timed_out(&mut self, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            self.release_on_drop();
+        }
+    }
 }
 
 impl Drop for FloorRegistration {
     fn drop(&mut self) {
         let retention = self.manager.config.disconnect_retention();
-        if retention.is_zero() {
+        if !self.retain || retention.is_zero() {
             self.manager.replica_floors.remove(&self.replica_id);
             return;
         }
@@ -1298,6 +1343,35 @@ mod tests {
         assert_eq!(mgr.compaction_floor(), None);
         assert_eq!(source(), None);
         assert_eq!(metrics.replication_compaction_floor_offset.get() as u64, 0);
+    }
+
+    /// Expired retained floors are pruned when a replica registers, so the
+    /// registry stays bounded even when no compaction pass reads it.
+    #[tokio::test]
+    async fn register_prunes_expired_floors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 1, None);
+        for i in 0..3 {
+            drop(mgr.register_floor(&format!("old-{i}"), Arc::new(AtomicU64::new(first))));
+        }
+        assert_eq!(mgr.replica_floors.len(), 3);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let _reg = mgr.register_floor("new", Arc::new(AtomicU64::new(first)));
+        assert_eq!(mgr.replica_floors.len(), 1);
+    }
+
+    /// A guard told to release on drop skips the retention window.
+    #[tokio::test]
+    async fn release_on_drop_skips_retention() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 300, None);
+        let mut reg = mgr.register_floor("stuck", Arc::new(AtomicU64::new(first)));
+        reg.release_if_timed_out(&std::io::Error::other("broken pipe"));
+        reg.release_if_timed_out(&std::io::Error::from(std::io::ErrorKind::TimedOut));
+        drop(reg);
+        assert_eq!(mgr.compaction_floor(), None);
     }
 
     /// `disconnect_retention_secs: 0` releases the floor on disconnect.

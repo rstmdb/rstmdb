@@ -236,7 +236,19 @@ async fn floor_released_on_every_disconnect_path() {
 /// floor — well before the write timeout (10 s) would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evicted_stuck_replica_releases_floor() {
-    let primary = spawn_primary_opts(no_retention()).await;
+    evicted_stuck_replica_releases_floor_with(no_retention()).await;
+}
+
+/// The disconnect grace window is for connections that end on their own.
+/// A replica the primary drops as slow releases its position at once, or a
+/// stuck replica that keeps reconnecting would pin the floor forever.
+#[tokio::test]
+async fn evicted_stuck_replica_releases_floor_despite_retention() {
+    evicted_stuck_replica_releases_floor_with(PrimaryOpts::default()).await;
+}
+
+async fn evicted_stuck_replica_releases_floor_with(opts: PrimaryOpts) {
+    let primary = spawn_primary_opts(opts).await;
     primary
         .engine
         .put_machine("order", 1, &order_machine_def())
@@ -299,7 +311,17 @@ async fn evicted_stuck_replica_releases_floor() {
 /// must end it and release the floor.
 #[tokio::test]
 async fn stalled_catchup_releases_floor() {
-    let primary = spawn_primary_opts(no_retention()).await;
+    stalled_catchup_releases_floor_with(no_retention()).await;
+}
+
+/// A catch-up write that times out releases the floor despite retention.
+#[tokio::test]
+async fn stalled_catchup_releases_floor_despite_retention() {
+    stalled_catchup_releases_floor_with(PrimaryOpts::default()).await;
+}
+
+async fn stalled_catchup_releases_floor_with(opts: PrimaryOpts) {
+    let primary = spawn_primary_opts(opts).await;
     write_large_history(&primary);
 
     let _conn = stalled_replica(primary.addr).await;
