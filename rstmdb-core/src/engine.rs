@@ -551,11 +551,18 @@ impl StateMachineEngine {
                 }
             }
 
-            WalEntry::DeleteInstance { instance_id, .. } => {
+            WalEntry::DeleteInstance {
+                instance_id,
+                deleted_at,
+                ..
+            } => {
                 if let Some(instance_lock) = self.instances.get(&instance_id) {
                     let mut instance = instance_lock.write();
                     if !instance.is_deleted() {
-                        instance.deleted_at = Some(crate::instance::now_ms());
+                        // Entries written before the field existed carry no
+                        // time: use the replay time (errs late, never early).
+                        instance.deleted_at =
+                            Some(deleted_at.unwrap_or_else(crate::instance::now_ms));
                     }
                     instance.instance_state = crate::instance::InstanceState::Deleted;
                     instance.last_wal_offset = offset;
@@ -1079,15 +1086,17 @@ impl StateMachineEngine {
             return Ok(instance.last_wal_offset);
         }
 
-        // Write to WAL
+        // Write to WAL, with the delete time: replay and replicas keep it.
+        let deleted_at = crate::instance::now_ms();
         let entry = WalEntry::DeleteInstance {
             instance_id: instance_id.to_string(),
             idempotency_key: idempotency_key.map(|s| s.to_string()),
+            deleted_at: Some(deleted_at),
         };
         let (_, offset) = self.wal.append(&entry)?;
 
         // Update instance
-        instance.soft_delete(offset.as_u64());
+        instance.soft_delete_at(offset.as_u64(), deleted_at);
 
         Ok(offset.as_u64())
     }
@@ -2560,8 +2569,10 @@ mod tests {
         StateMachineEngine::new(config).unwrap()
     }
 
+    /// A delete written before entries carried a time is stamped with the
+    /// replay time (errs late, never early).
     #[test]
-    fn replayed_delete_sets_deleted_at() {
+    fn replayed_legacy_delete_sets_deleted_at() {
         let (dir, engine) = test_engine();
         engine
             .put_machine("order", 1, &sample_definition())
@@ -2569,7 +2580,14 @@ mod tests {
         engine
             .create_instance("i-1", "order", 1, json!({}), None)
             .unwrap();
-        engine.delete_instance("i-1", None).unwrap();
+        engine
+            .wal()
+            .append(&WalEntry::DeleteInstance {
+                instance_id: "i-1".to_string(),
+                idempotency_key: None,
+                deleted_at: None,
+            })
+            .unwrap();
         drop(engine);
 
         let before = crate::instance::now_ms();
@@ -4413,6 +4431,7 @@ mod tests {
                 WalEntry::DeleteInstance {
                     instance_id: "i-repl-del".to_string(),
                     idempotency_key: None,
+                    deleted_at: None,
                 },
             )
             .unwrap();
@@ -4569,6 +4588,7 @@ mod tests {
                 WalEntry::DeleteInstance {
                     instance_id: "i-full".to_string(),
                     idempotency_key: None,
+                    deleted_at: None,
                 },
             )
             .unwrap();
@@ -5676,6 +5696,60 @@ mod tests {
             .unwrap();
         assert_eq!(engine.purge_tombstones(i64::MAX), 0);
         assert!(engine.get_instance("a").is_ok());
+    }
+
+    /// The delete time is written to the WAL, so replaying the delete after a
+    /// restart (no snapshot) keeps it instead of restarting the retention
+    /// clock.
+    #[test]
+    fn replayed_delete_keeps_original_delete_time() {
+        let (dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let t = deleted_at_of(&engine, "a");
+        drop(engine);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let engine = reopen_with(&dir, RecoveryState::default()).with_allow_instance_recreate(true);
+        assert_eq!(deleted_at_of(&engine, "a"), t);
+    }
+
+    /// A replica applying a replicated delete takes the primary's delete
+    /// time; an entry from an older primary (no time) falls back to now.
+    #[test]
+    fn replicated_delete_uses_the_entry_delete_time() {
+        let (_dir, engine) = tombstone_engine(true);
+        for id in ["a", "b"] {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        engine
+            .apply_replicated_entry(
+                0,
+                WalEntry::DeleteInstance {
+                    instance_id: "a".to_string(),
+                    idempotency_key: None,
+                    deleted_at: Some(1_234),
+                },
+            )
+            .unwrap();
+        assert_eq!(deleted_at_of(&engine, "a"), 1_234);
+
+        let before = crate::instance::now_ms();
+        engine
+            .apply_replicated_entry(
+                0,
+                WalEntry::DeleteInstance {
+                    instance_id: "b".to_string(),
+                    idempotency_key: None,
+                    deleted_at: None,
+                },
+            )
+            .unwrap();
+        assert!(deleted_at_of(&engine, "b") >= before);
     }
 
     /// More tombstones than one write-gate batch are all purged.

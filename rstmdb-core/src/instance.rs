@@ -142,11 +142,15 @@ impl Instance {
     /// assert!(!instance.is_active());
     /// ```
     pub fn soft_delete(&mut self, wal_offset: u64) {
+        self.soft_delete_at(wal_offset, now_ms());
+    }
+
+    /// [`Self::soft_delete`] with an explicit delete time (unix ms).
+    pub fn soft_delete_at(&mut self, wal_offset: u64, deleted_at: i64) {
         self.instance_state = InstanceState::Deleted;
         self.last_wal_offset = wal_offset;
-        let now = now_ms();
-        self.updated_at = now;
-        self.deleted_at = Some(now);
+        self.updated_at = deleted_at;
+        self.deleted_at = Some(deleted_at);
     }
 
     /// Returns true if the instance is active.

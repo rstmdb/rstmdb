@@ -360,8 +360,12 @@ mod tests {
         assert!(engine.contains_instance("busy"));
     }
 
+    /// A purge is not durable until compaction drops the delete from the WAL,
+    /// so a restart before that brings the tombstone back. It keeps its
+    /// original delete time (carried by the WAL entry), so it is purged again
+    /// on the next sweep rather than after a fresh retention window.
     #[test]
-    fn restart_with_wal_resurrects_tombstone_then_repurges() {
+    fn restart_with_wal_resurrects_tombstone_with_original_delete_time() {
         let tmp = tempfile::TempDir::new().unwrap();
         let engine = engine_with_tombstone(tmp.path());
         let store = open_store(tmp.path());
@@ -371,19 +375,18 @@ mod tests {
 
         drop(engine);
         drop(store);
-        let reopen_time = rstmdb_core::now_ms();
         let engine = Arc::new(reopen(tmp.path()));
         let store = open_store(tmp.path());
         assert!(engine.contains_instance("a"));
         let resurrected = instance(&engine, "a");
         assert!(resurrected.is_deleted());
-        let at = resurrected.deleted_at.unwrap();
-        assert!(at >= reopen_time, "replay must restamp deleted_at");
+        assert_eq!(
+            resurrected.deleted_at,
+            Some(at),
+            "replay restarted the clock"
+        );
 
-        let sweeper = sweeper(&engine, &store, 1);
-        assert_eq!(sweeper.sweep_once(reopen_time - 1), SweepResult::default());
-        assert!(engine.contains_instance("a"));
-        assert_eq!(sweeper.sweep_once(at + 1000).purged, 1);
+        assert_eq!(sweeper(&engine, &store, 1).sweep_once(at + 1000).purged, 1);
         assert!(!engine.contains_instance("a"));
     }
 
