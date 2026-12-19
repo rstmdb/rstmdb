@@ -45,6 +45,63 @@ async fn replica_purges_replicated_tombstone() {
     cluster.shutdown();
 }
 
+fn deleted_at(engine: &StateMachineEngine, id: &str) -> Option<i64> {
+    engine
+        .instances_for_snapshot()
+        .into_iter()
+        .map(|(i, _)| i)
+        .find(|i| i.id == id)
+        .and_then(|i| i.deleted_at)
+}
+
+/// Ids purged on one side only, then re-created on the primary, converge:
+/// `p` was purged on the primary while the replica still holds its
+/// tombstone, `r` on the replica while the primary still holds it. Replicas
+/// also take the primary's delete time.
+#[tokio::test]
+async fn recreate_after_purge_converges_on_replica() {
+    let cluster = Cluster::spawn(1).await;
+    let primary = &cluster.primary.engine;
+    let replica = &cluster.replicas[0].engine;
+    primary
+        .put_machine("order", 1, &order_machine_def())
+        .unwrap();
+    for id in ["p", "r", "keep"] {
+        primary
+            .create_instance(id, "order", 1, json!({"gen": 1}), None)
+            .unwrap();
+    }
+    primary.delete_instance("p", None).unwrap();
+    primary.delete_instance("r", None).unwrap();
+    cluster.wait_converged(Duration::from_secs(10)).await;
+    for id in ["p", "r"] {
+        assert_eq!(deleted_at(replica, id), deleted_at(primary, id));
+    }
+
+    // Purge `p` on the primary only and `r` on the replica only.
+    assert_eq!(primary.purge_tombstone_ids(&["p".to_string()], i64::MAX), 1);
+    assert_eq!(replica.purge_tombstone_ids(&["r".to_string()], i64::MAX), 1);
+
+    for id in ["p", "r"] {
+        primary
+            .create_instance(id, "order", 1, json!({"gen": 2}), None)
+            .unwrap();
+        primary
+            .apply_event(id, "PAY", json!({}), None, None, None, None)
+            .unwrap();
+    }
+    cluster.wait_converged(Duration::from_secs(10)).await;
+    cluster.assert_parity();
+    for id in ["p", "r"] {
+        let inst = replica.get_instance(id).unwrap();
+        assert!(!inst.is_deleted(), "{id} still a tombstone on the replica");
+        assert_eq!(inst.ctx["gen"], 2);
+        assert_eq!(inst.state, "paid");
+    }
+
+    cluster.shutdown();
+}
+
 fn send(
     handler: &CommandHandler,
     session: &mut Session,

@@ -45,6 +45,8 @@ pub struct SnapshotStore {
     index: RwLock<HashMap<String, SnapshotMeta>>,
     /// Serializes mutations so index.json / machines.json writes never race.
     write_lock: Mutex<()>,
+    /// Successful index.json writes since open.
+    index_writes: std::sync::atomic::AtomicU64,
 }
 
 const INDEX_FILE: &str = "index.json";
@@ -126,6 +128,7 @@ impl SnapshotStore {
             dir,
             index: RwLock::new(HashMap::new()),
             write_lock: Mutex::new(()),
+            index_writes: std::sync::atomic::AtomicU64::new(0),
         };
 
         // Load existing snapshot index
@@ -152,7 +155,17 @@ impl SnapshotStore {
     /// Saves the snapshot index to disk.
     fn save_index(&self) -> Result<(), StorageError> {
         let data = serde_json::to_vec_pretty(&*self.index.read())?;
-        atomic_write(&self.dir.join(INDEX_FILE), &data)
+        atomic_write(&self.dir.join(INDEX_FILE), &data)?;
+        self.index_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Successful `index.json` writes since the store was opened. Each one
+    /// rewrites the whole index, so this shows how often bulk operations
+    /// (compaction, tombstone sweeps) pay that cost.
+    pub fn index_writes(&self) -> u64 {
+        self.index_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Creates a snapshot for an instance and persists it to disk.
@@ -922,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_snapshots_writes_index_before_removing_files() {
+    fn delete_snapshots_removes_indexed_snapshots() {
         let dir = TempDir::new().unwrap();
         let store = SnapshotStore::open(dir.path()).unwrap();
         let ids = snapshot_n(&store, 10);
@@ -980,33 +993,48 @@ mod tests {
         assert_eq!(state.snapshots[0].snapshot_id, ids[1]);
     }
 
-    #[cfg(unix)]
+    /// The index is written before any file is removed: when that write
+    /// fails, every file (and the in-memory index) is left as it was, so no
+    /// indexed snapshot ever points at a missing file. The blocker works for
+    /// privileged users too, unlike a read-only directory.
     #[test]
     fn delete_snapshots_restores_index_when_index_write_fails() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         let store = SnapshotStore::open(dir.path()).unwrap();
         let ids = snapshot_n(&store, 3);
+        let saved = fs::read(dir.path().join(INDEX_FILE)).unwrap();
 
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
-        // Privileged users (e.g. root in CI containers) ignore permissions.
-        let enforced = File::create(dir.path().join("probe")).is_err();
-        let result = store.delete_snapshots(&ids[..2]);
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        if !enforced {
-            return;
-        }
-
-        assert!(result.is_err());
+        block_index(dir.path());
+        assert!(store.delete_snapshots(&ids[..2]).is_err());
         assert_eq!(store.snapshot_count(), 3);
         for id in &ids {
-            assert!(dir.path().join(format!("{id}.snap")).exists());
+            assert!(
+                dir.path().join(format!("{id}.snap")).exists(),
+                "{id}.snap removed before the index write succeeded"
+            );
         }
-        // Retried later, the delete goes through.
+
+        // Retried once the index is writable again, the delete goes through.
+        fs::remove_dir_all(dir.path().join(INDEX_FILE)).unwrap();
+        fs::write(dir.path().join(INDEX_FILE), saved).unwrap();
         assert_eq!(store.delete_snapshots(&ids[..2]).unwrap(), 2);
         drop(store);
         let store = SnapshotStore::open(dir.path()).unwrap();
         assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+    }
+
+    /// Deleting many snapshots costs one index write, not one per snapshot.
+    #[test]
+    fn delete_snapshots_writes_the_index_once() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 10);
+        let before = store.index_writes();
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 7);
+        assert_eq!(store.index_writes() - before, 1);
+        // Nothing indexed to remove: no write at all.
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 0);
+        assert_eq!(store.index_writes() - before, 1);
     }
 
     #[cfg(unix)]

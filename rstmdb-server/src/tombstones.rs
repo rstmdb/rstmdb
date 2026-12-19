@@ -449,7 +449,13 @@ mod tests {
         snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
         assert_eq!(store.snapshot_count(), 51);
 
+        let writes = store.index_writes();
         let result = sweeper(&engine, &store, 1).sweep_once(rstmdb_core::now_ms() + 1001);
+        assert_eq!(
+            store.index_writes() - writes,
+            1,
+            "one index write per sweep"
+        );
         assert_eq!(
             result,
             SweepResult {
