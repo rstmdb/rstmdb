@@ -7,21 +7,26 @@
 use crate::auth::TokenValidator;
 use crate::config::{ReplicationConfig, ReplicationMode};
 use crate::metrics::Metrics;
-use crate::replication::protocol::ReplicationMessage;
+use crate::replication::protocol::{
+    ReplicationMessage, SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY, SYNC_CODE_OFFSET_TOO_OLD,
+};
 use crate::stream::MaybeTlsStream;
 use dashmap::DashMap;
 use rstmdb_core::StateMachineEngine;
 use rstmdb_protocol::{Decoder, Encoder};
-use rstmdb_wal::WalOffset;
+use rstmdb_wal::{WalError, WalOffset};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{split, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// Information about a connected replica.
 struct ReplicaInfo {
     /// Channel to send entries to this replica's streaming task.
     entry_tx: mpsc::Sender<ReplicationMessage>,
+    /// Fired by the tailer when it evicts this replica as slow, so the
+    /// connection handler ends even if its writer is stuck mid-write.
+    evict_tx: oneshot::Sender<()>,
     /// Last sequence ACKed by this replica. Kept for lag observability only.
     last_acked_sequence: Arc<AtomicU64>,
     /// Highest **primary WAL offset** ACKed by this replica. This — not the
@@ -30,6 +35,16 @@ struct ReplicaInfo {
     /// entry up to X. Sequences can't provide that guarantee under concurrent
     /// writes (sequence N+1 can land at a lower offset than N).
     last_acked_offset: Arc<AtomicU64>,
+}
+
+/// A replica's entry in the compaction-floor registry.
+struct FloorEntry {
+    /// Acked-offset watermark. Shared with the connection handler while it
+    /// runs; frozen (a private copy) once the connection ends.
+    acked_offset: Arc<AtomicU64>,
+    /// `None` while connected. Once disconnected, the entry keeps holding the
+    /// floor until this instant, then is pruned on the next floor read.
+    expires_at: Option<std::time::Instant>,
 }
 
 /// Tracks the WAL position the tailer has streamed up to.
@@ -56,6 +71,14 @@ pub struct ReplicationManager {
     engine: Arc<StateMachineEngine>,
     /// Connected replicas by ID.
     replicas: DashMap<String, ReplicaInfo>,
+    /// Acked-offset watermark of every replica connection, from the moment
+    /// its handshake is accepted until its connection handler returns — and,
+    /// frozen, for `disconnect_retention_secs` after that. Wider than
+    /// `replicas`: it includes replicas still in catch-up or gap-fill, ones
+    /// the tailer evicted whose handler has not finished yet, and recently
+    /// disconnected ones. This is what bounds compaction (see
+    /// `compaction_floor`).
+    replica_floors: DashMap<String, FloorEntry>,
     /// Next replica ID counter.
     next_replica_id: AtomicU64,
     /// WAL tailer position — protected by mutex since only the tailer task writes it.
@@ -123,6 +146,7 @@ impl ReplicationManager {
             config,
             engine,
             replicas: DashMap::new(),
+            replica_floors: DashMap::new(),
             next_replica_id: AtomicU64::new(1),
             tail_position: Mutex::new(TailPosition {
                 sequence: last_seq,
@@ -232,7 +256,9 @@ impl ReplicationManager {
                             replica_id,
                             seq,
                         );
-                        self.replicas.remove(replica_id);
+                        if let Some((_, info)) = self.replicas.remove(replica_id) {
+                            let _ = info.evict_tx.send(());
+                        }
                         if let Some(ref m) = self.metrics {
                             m.replication_slow_replica_disconnects_total.inc();
                         }
@@ -300,8 +326,9 @@ impl ReplicationManager {
                     ok: false,
                     primary_sequence: 0,
                     error: Some("authentication failed".to_string()),
+                    code: None,
                 };
-                let _ = Self::send_message(&mut stream, &resp).await;
+                let _ = self.send_message_timed(&mut stream, &resp).await;
                 return;
             }
         }
@@ -312,22 +339,112 @@ impl ReplicationManager {
             self.next_replica_id.fetch_add(1, Ordering::Relaxed)
         );
 
-        // Send sync response
-        let resp = ReplicationMessage::ReplicateSyncResponse {
-            ok: true,
-            primary_sequence,
-            error: None,
-        };
-        if Self::send_message(&mut stream, &resp).await.is_err() {
+        // Refuse a resume offset at or past our WAL head. `latest_offset()` is
+        // where the next record goes, so no record exists there, while a
+        // replica's cursor is the start of a record it consumed. Such a cursor
+        // was recorded against a different primary (typically the old primary
+        // before a failover); offsets are not comparable across primaries, and
+        // streaming from it would make the replica drop our writes up to that
+        // offset as duplicates.
+        let head = self
+            .engine
+            .wal()
+            .latest_offset()
+            .map(|o| o.as_u64())
+            .unwrap_or(0);
+        if last_primary_offset > 0 && last_primary_offset >= head {
+            tracing::warn!(
+                "Rejecting replica {}: resume offset {} is at or past this primary's WAL head {} \
+                 (cursor from a different primary?)",
+                replica_id,
+                last_primary_offset,
+                head
+            );
+            let resp = ReplicationMessage::ReplicateSyncResponse {
+                ok: false,
+                primary_sequence,
+                error: Some(format!(
+                    "replica resume offset {} is at or past this primary's WAL head {}; \
+                     the replica's cursor was recorded against a different primary",
+                    last_primary_offset, head
+                )),
+                code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
+            };
+            let _ = self.send_message_timed(&mut stream, &resp).await;
             return;
         }
 
-        tracing::info!(
-            "Replica {} connected, last_sequence={}, primary_sequence={}",
-            replica_id,
-            last_sequence,
-            primary_sequence
-        );
+        // A replica with no cursor (offset 0) filters on its own last sequence.
+        // If that is ahead of ours (we lost our tail, or the replica belongs to
+        // another history), it would silently drop our new writes as
+        // duplicates.
+        if last_primary_offset == 0 && last_sequence > primary_sequence {
+            tracing::warn!(
+                "Rejecting replica {}: its last sequence {} is ahead of this primary's {}",
+                replica_id,
+                last_sequence,
+                primary_sequence
+            );
+            let resp = ReplicationMessage::ReplicateSyncResponse {
+                ok: false,
+                primary_sequence,
+                error: Some(format!(
+                    "replica last sequence {} is ahead of this primary's last sequence {}; \
+                     the replica has data this primary does not (restore it from a primary backup)",
+                    last_sequence, primary_sequence
+                )),
+                code: Some(SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY.to_string()),
+            };
+            let _ = self.send_message_timed(&mut stream, &resp).await;
+            return;
+        }
+
+        // Refuse a start position whose history compaction already deleted.
+        // Streaming from the earliest remaining segment instead would leave the
+        // replica silently missing data (#28).
+        match self
+            .engine
+            .wal()
+            .check_replication_start(last_primary_offset, last_sequence)
+        {
+            Ok(()) => {}
+            Err(e @ (WalError::OffsetTooOld { .. } | WalError::SequenceTooOld { .. })) => {
+                let (requested, earliest) = match &e {
+                    WalError::OffsetTooOld {
+                        requested,
+                        earliest,
+                    }
+                    | WalError::SequenceTooOld {
+                        requested,
+                        earliest,
+                    } => (*requested, *earliest),
+                    _ => unreachable!(),
+                };
+                tracing::warn!(
+                    "Rejecting replica {}: requested={}, earliest={} ({})",
+                    replica_id,
+                    requested,
+                    earliest,
+                    e
+                );
+                let resp = ReplicationMessage::ReplicateSyncResponse {
+                    ok: false,
+                    primary_sequence,
+                    error: Some(e.to_string()),
+                    code: Some(SYNC_CODE_OFFSET_TOO_OLD.to_string()),
+                };
+                let _ = self.send_message_timed(&mut stream, &resp).await;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Replica {} start-position check failed, closing connection: {}",
+                    replica_id,
+                    e
+                );
+                return;
+            }
+        }
 
         // Shared ACK watermarks, updated by the reader during BOTH catch-up and
         // live streaming. Created before catch-up (and before the replica joins
@@ -343,6 +460,39 @@ impl ReplicationManager {
         // has; subsequent ACKs only advance it.
         let last_acked_sequence = Arc::new(AtomicU64::new(last_sequence));
         let last_acked_offset = Arc::new(AtomicU64::new(last_primary_offset));
+        // Where the replica would resume after a crash: its persisted cursor,
+        // which can trail its ACKs. Seeded with the handshake offset (the
+        // cursor it just resumed from). This, not the ACK, holds the floor.
+        let floor_offset = Arc::new(AtomicU64::new(last_primary_offset));
+
+        // Pin compaction below this replica from now until this handler
+        // returns — through catch-up, gap-fill and live streaming, and
+        // regardless of whether the tailer evicts it from the fan-out map —
+        // then for `disconnect_retention_secs` at its last acked offset —
+        // unless this primary drops the replica as stuck (eviction or a timed
+        // out write), which releases it at once.
+        // Only accepted handshakes get here, so rejected replicas pin nothing.
+        let mut floor = self.register_floor(&replica_id, floor_offset.clone());
+
+        // Send sync response
+        let resp = ReplicationMessage::ReplicateSyncResponse {
+            ok: true,
+            primary_sequence,
+            error: None,
+            code: None,
+        };
+        if let Err(e) = self.send_message_timed(&mut stream, &resp).await {
+            self.log_write_failure(&replica_id, "sync response", &e);
+            floor.release_if_timed_out(&e);
+            return;
+        }
+
+        tracing::info!(
+            "Replica {} connected, last_sequence={}, primary_sequence={}",
+            replica_id,
+            last_sequence,
+            primary_sequence
+        );
 
         // Split the stream BEFORE catch-up. The replica ACKs every entry during
         // catch-up; if we don't drain those ACKs concurrently, the primary's TCP
@@ -356,6 +506,7 @@ impl ReplicationManager {
         let mgr_reader = self.clone();
         let ack_seq = last_acked_sequence.clone();
         let ack_off = last_acked_offset.clone();
+        let floor_off = floor_offset.clone();
         let reader_handle = tokio::spawn(async move {
             let mut decoder = Decoder::new();
             let mut buf = [0u8; super::REPLICATION_READ_BUF_SIZE];
@@ -369,8 +520,15 @@ impl ReplicationManager {
                             if let Ok(ReplicationMessage::ReplicateAck {
                                 sequence,
                                 applied_offset,
+                                persisted_offset,
                             }) = ReplicationMessage::from_bytes(&payload)
                             {
+                                // Replicas that report no persisted cursor
+                                // keep the floor on their ACKs.
+                                let floor_to = persisted_offset.unwrap_or(applied_offset);
+                                if floor_to > 0 {
+                                    floor_off.fetch_max(floor_to, Ordering::Release);
+                                }
                                 ack_seq.fetch_max(sequence, Ordering::Release);
                                 if applied_offset > 0 {
                                     let prev = ack_off.fetch_max(applied_offset, Ordering::Release);
@@ -397,7 +555,12 @@ impl ReplicationManager {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("Replica {} catch-up failed: {}", replica_id, e);
-                let _ = write_half.shutdown().await;
+                floor.release_if_timed_out(&e);
+                // Abort the reader rather than waiting for EOF: a peer that
+                // stopped reading may never close its side, and this handler
+                // (and its compaction-floor registration) must end now.
+                let _ = tokio::time::timeout(self.write_timeout(), write_half.shutdown()).await;
+                reader_handle.abort();
                 let _ = reader_handle.await;
                 return;
             }
@@ -409,10 +572,12 @@ impl ReplicationManager {
         // fills and it's disconnected as genuinely slow (the intended behavior).
         let (entry_tx, mut entry_rx) =
             mpsc::channel::<ReplicationMessage>(super::REPLICA_CHANNEL_CAPACITY);
+        let (evict_tx, mut evict_rx) = oneshot::channel::<()>();
         self.replicas.insert(
             replica_id.clone(),
             ReplicaInfo {
                 entry_tx,
+                evict_tx,
                 last_acked_sequence: last_acked_sequence.clone(),
                 last_acked_offset: last_acked_offset.clone(),
             },
@@ -436,17 +601,25 @@ impl ReplicationManager {
             .await
         {
             tracing::warn!("Replica {} gap-fill failed: {}", replica_id, e);
+            floor.release_if_timed_out(&e);
             self.replicas.remove(&replica_id);
-            let _ = write_half.shutdown().await;
+            let _ = tokio::time::timeout(self.write_timeout(), write_half.shutdown()).await;
+            reader_handle.abort();
             let _ = reader_handle.await;
             return;
         }
 
         // Live streaming loop
         let mgr = self.clone();
+        let writer_replica_id = replica_id.clone();
 
-        // Spawn writer task: sends entries from channel to replica
-        let writer_handle = tokio::spawn(async move {
+        // Spawn writer task: sends entries from channel to replica. Every write
+        // is bounded by `write_timeout`: a peer that keeps its TCP connection
+        // open but stops reading would otherwise park this task forever.
+        // Returns true when it stopped on a timed-out write.
+        let mut writer_handle = tokio::spawn(async move {
+            let timeout = mgr.write_timeout();
+            let mut timed_out = false;
             // Heartbeat interval
             let mut heartbeat_interval = tokio::time::interval(mgr.config.heartbeat_interval());
 
@@ -459,7 +632,9 @@ impl ReplicationManager {
                                 Err(_) => continue,
                             };
                             let frame = Encoder::encode_raw(&bytes);
-                            if write_half.write_all(&frame).await.is_err() {
+                            if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
+                                mgr.log_write_failure(&writer_replica_id, "live entry", &e);
+                                timed_out = e.kind() == std::io::ErrorKind::TimedOut;
                                 break;
                             }
                         }
@@ -483,7 +658,9 @@ impl ReplicationManager {
                             Err(_) => continue,
                         };
                         let frame = Encoder::encode_raw(&bytes);
-                        if write_half.write_all(&frame).await.is_err() {
+                        if let Err(e) = write_timed(&mut write_half, &frame, timeout).await {
+                            mgr.log_write_failure(&writer_replica_id, "heartbeat", &e);
+                            timed_out = e.kind() == std::io::ErrorKind::TimedOut;
                             break;
                         }
                     }
@@ -492,17 +669,71 @@ impl ReplicationManager {
             }
             // Ensure the TCP stream is closed so the replica detects disconnect
             // and enters its reconnect loop instead of blocking on read().
-            let _ = write_half.shutdown().await;
+            let _ = tokio::time::timeout(timeout, write_half.shutdown()).await;
+            timed_out
         });
 
-        // Wait for either task to finish
+        // Wait for either task to finish, or for the tailer to evict this
+        // replica. Eviction usually means the writer is parked inside a write
+        // to a peer that stopped reading, so it would not notice the closed
+        // channel; don't wait for it.
+        let mut reader_handle = reader_handle;
         tokio::select! {
-            _ = writer_handle => {},
-            _ = reader_handle => {},
+            res = &mut writer_handle => {
+                if matches!(res, Ok(true)) {
+                    floor.release_on_drop();
+                }
+            },
+            _ = &mut reader_handle => {},
+            _ = &mut evict_rx => {
+                tracing::warn!("Replica {} evicted; closing its connection", replica_id);
+                floor.release_on_drop();
+            },
         }
+        // Whichever branch fired, the connection is over: stop both tasks so
+        // nothing outlives this handler (and its compaction-floor guard).
+        writer_handle.abort();
+        reader_handle.abort();
 
         tracing::info!("Replica {} disconnected", replica_id);
         self.replicas.remove(&replica_id);
+    }
+
+    /// Upper bound on any single write to a replica: `max(3 × heartbeat, 10 s)`.
+    /// A write that takes longer means the peer stopped reading; the
+    /// connection is dropped so it can't pin the compaction floor forever.
+    fn write_timeout(&self) -> std::time::Duration {
+        std::cmp::max(
+            self.config.heartbeat_interval() * 3,
+            std::time::Duration::from_secs(10),
+        )
+    }
+
+    fn log_write_failure(&self, replica_id: &str, what: &str, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            tracing::warn!(
+                "Replica {} write timed out after {:?} ({}); closing connection",
+                replica_id,
+                self.write_timeout(),
+                what
+            );
+        } else {
+            tracing::debug!("Replica {} write failed ({}): {}", replica_id, what, e);
+        }
+    }
+
+    /// Sends one RCPX-framed replication message, bounded by
+    /// [`Self::write_timeout`].
+    async fn send_message_timed<W>(
+        &self,
+        stream: &mut W,
+        msg: &ReplicationMessage,
+    ) -> Result<(), std::io::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+        write_timed(stream, &Encoder::encode_raw(&bytes), self.write_timeout()).await
     }
 
     /// Streams catch-up entries to a replica, repeatedly, until it converges on
@@ -549,11 +780,7 @@ impl ReplicationManager {
     where
         W: AsyncWrite + Unpin,
     {
-        let entries = self
-            .engine
-            .wal()
-            .read_from(WalOffset::from_u64(from_offset), None)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let entries = self.read_catchup_entries(from_offset, last_sequence, || {})?;
 
         let mut max_offset = from_offset;
         let mut sent = 0;
@@ -579,7 +806,7 @@ impl ReplicationManager {
                 entry,
                 timestamp_ms: now_unix_ms(),
             };
-            Self::send_message(stream, &msg).await?;
+            self.send_message_timed(stream, &msg).await?;
             // Catch-up also advances the streamed high-water: a write can reach
             // replicas via catch-up rather than the live tailer, and the sync
             // barrier must account for it.
@@ -594,21 +821,44 @@ impl ReplicationManager {
         }
 
         if sent > 0 {
-            stream.flush().await?;
+            tokio::time::timeout(self.write_timeout(), stream.flush())
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
             tracing::info!("Sent {} catch-up entries to replica", sent);
         }
 
         Ok(max_offset)
     }
 
-    /// Sends a single replication message over any async stream using RCPX framing.
-    async fn send_message<W>(stream: &mut W, msg: &ReplicationMessage) -> Result<(), std::io::Error>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
-        let frame = Encoder::encode_raw(&bytes);
-        stream.write_all(&frame).await
+    /// Reads every WAL entry a catch-up pass may send, and proves the read did
+    /// not start past history that compaction deleted.
+    ///
+    /// The start-position check runs AFTER the read, not before: a check that
+    /// passes and then releases the segments lock leaves a window in which
+    /// `compact_before` can delete `from_offset`'s segment, and the read would
+    /// then silently begin at the next segment (a gap the offset filter cannot
+    /// see). Segments are only ever removed from the front, and the earliest
+    /// sequence only grows, so a check that passes after the read proves the
+    /// required history still existed during the read. A compaction landing
+    /// between the read and the check can only cause a spurious rejection (the
+    /// replica reconnects and is judged afresh), never a gap.
+    ///
+    /// `between_read_and_check` is a no-op in production; tests use it to put
+    /// a compaction into that window.
+    fn read_catchup_entries(
+        &self,
+        from_offset: u64,
+        last_sequence: u64,
+        between_read_and_check: impl FnOnce(),
+    ) -> Result<Vec<(u64, WalOffset, rstmdb_wal::WalEntry)>, std::io::Error> {
+        let wal = self.engine.wal();
+        let entries = wal
+            .read_from(WalOffset::from_u64(from_offset), None)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        between_read_and_check();
+        wal.check_replication_start(from_offset, last_sequence)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(entries)
     }
 
     /// Waits until the current WAL head is durable on enough replicas, or
@@ -696,6 +946,90 @@ impl ReplicationManager {
         }
     }
 
+    /// Lowest WAL offset any connected replica — or one disconnected less than
+    /// `disconnect_retention_secs` ago — may still need, or `None` when there
+    /// is none. Compaction must not delete history at or past this offset.
+    /// `Some(0)` means a replica needs everything (fresh replica, or one that
+    /// sent no cursor).
+    ///
+    /// Covers replicas still catching up, not just those in the fan-out map.
+    /// A replica that registers after this was sampled can only have passed
+    /// its handshake check against history that existed at the time; if
+    /// compaction then deletes that history, the catch-up read's re-check
+    /// (`read_catchup_entries`) refuses it rather than streaming a gap.
+    pub fn compaction_floor(&self) -> Option<u64> {
+        self.compaction_floor_holder().map(|(_, offset)| offset)
+    }
+
+    /// [`Self::compaction_floor`] together with the id of the replica holding
+    /// it (the slowest one), for logging why compaction kept segments. A
+    /// disconnected (retained) holder's id carries a
+    /// ` (disconnected, expires in Ns)` suffix. Prunes expired entries.
+    pub fn compaction_floor_holder(&self) -> Option<(String, u64)> {
+        let now = std::time::Instant::now();
+        self.prune_expired_floors(now);
+        self.replica_floors
+            .iter()
+            .map(|r| {
+                let entry = r.value();
+                let id = match entry.expires_at {
+                    None => r.key().clone(),
+                    Some(at) => format!(
+                        "{} (disconnected, expires in {}s)",
+                        r.key(),
+                        at.saturating_duration_since(now).as_secs_f64().ceil() as u64
+                    ),
+                };
+                (id, entry.acked_offset.load(Ordering::Acquire))
+            })
+            .min_by_key(|(_, offset)| *offset)
+    }
+
+    /// Floor source for compaction passes: each read also publishes the floor
+    /// as `rstmdb_replication_compaction_floor_offset` (0 with no replica).
+    pub fn compaction_floor_source(self: &Arc<Self>) -> crate::compaction::ReplicaFloorSource {
+        let manager = self.clone();
+        Arc::new(move || {
+            let holder = manager.compaction_floor_holder();
+            if let Some(ref m) = manager.metrics {
+                m.replication_compaction_floor_offset
+                    .set(holder.as_ref().map_or(0, |(_, offset)| *offset) as f64);
+            }
+            holder
+        })
+    }
+
+    /// Registers a replica connection's acked-offset watermark in the floor
+    /// registry. When the returned guard drops the entry is frozen and kept
+    /// for `disconnect_retention_secs` (removed at once if that is 0).
+    fn register_floor(
+        self: &Arc<Self>,
+        replica_id: &str,
+        acked_offset: Arc<AtomicU64>,
+    ) -> FloorRegistration {
+        // Prune here too: with auto-compaction off nothing else reads the
+        // registry, and every reconnect adds an entry under a new id.
+        self.prune_expired_floors(std::time::Instant::now());
+        self.replica_floors.insert(
+            replica_id.to_string(),
+            FloorEntry {
+                acked_offset,
+                expires_at: None,
+            },
+        );
+        FloorRegistration {
+            manager: self.clone(),
+            replica_id: replica_id.to_string(),
+            retain: true,
+        }
+    }
+
+    /// Drops retained floors whose window has passed.
+    fn prune_expired_floors(&self, now: std::time::Instant) {
+        self.replica_floors
+            .retain(|_, e| e.expires_at.is_none_or(|at| at > now));
+    }
+
     /// Returns the number of connected replicas.
     pub fn connected_replica_count(&self) -> usize {
         self.replicas.len()
@@ -743,10 +1077,351 @@ impl ReplicationManager {
     }
 }
 
+/// Keeps a replica's position in the compaction-floor registry for as long as
+/// its connection handler holds it. Dropping it (on any return path, or if the
+/// handler task is aborted) marks the replica disconnected: its last acked
+/// offset is frozen and keeps holding the floor for the configured retention
+/// window, or is removed at once when that window is 0. A reconnect registers
+/// a new entry under its new id; the retained one simply expires.
+///
+/// The window is for connections that end on their own (a network blip, a
+/// replica restart). A connection this primary drops because the replica is
+/// stuck releases at once: such a replica keeps reconnecting at the same
+/// position, and retaining each attempt would pin the floor forever.
+struct FloorRegistration {
+    manager: Arc<ReplicationManager>,
+    replica_id: String,
+    /// Keep the position for the retention window after the drop.
+    retain: bool,
+}
+
+impl FloorRegistration {
+    /// Releases the floor at once when the guard drops, without retention.
+    fn release_on_drop(&mut self) {
+        self.retain = false;
+    }
+
+    /// [`Self::release_on_drop`] if `e` is a timed-out write (a stuck peer).
+    fn release_if_timed_out(&mut self, e: &std::io::Error) {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            self.release_on_drop();
+        }
+    }
+}
+
+impl Drop for FloorRegistration {
+    fn drop(&mut self) {
+        let retention = self.manager.config.disconnect_retention();
+        if !self.retain || retention.is_zero() {
+            self.manager.replica_floors.remove(&self.replica_id);
+            return;
+        }
+        if let Some(mut entry) = self.manager.replica_floors.get_mut(&self.replica_id) {
+            let last = entry.acked_offset.load(Ordering::Acquire);
+            entry.acked_offset = Arc::new(AtomicU64::new(last));
+            entry.expires_at = Some(std::time::Instant::now() + retention);
+        }
+    }
+}
+
+/// Writes `frame` in full, failing with `ErrorKind::TimedOut` if that takes
+/// longer than `timeout` (the peer stopped reading).
+async fn write_timed<W>(
+    stream: &mut W,
+    frame: &[u8],
+    timeout: std::time::Duration,
+) -> Result<(), std::io::Error>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, stream.write_all(frame))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
 /// Returns the current Unix timestamp in milliseconds (0 if clock is before epoch).
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstmdb_wal::{FsyncPolicy, WalConfig};
+    use serde_json::json;
+
+    /// Builds an engine whose WAL spans several small segments. Returns the
+    /// engine and the offset of the first instance write.
+    fn multi_segment_engine(dir: &std::path::Path) -> (Arc<StateMachineEngine>, u64) {
+        let wal_config = WalConfig::new(dir)
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::Never);
+        let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
+        engine
+            .put_machine(
+                "m",
+                1,
+                &json!({
+                    "states": ["a", "b"],
+                    "initial": "a",
+                    "transitions": [{"from": "a", "event": "GO", "to": "b"}]
+                }),
+            )
+            .unwrap();
+        let mut first_seq = 0;
+        for i in 0..300 {
+            // `create_instance` returns the WAL sequence, not the offset.
+            let (_, seq) = engine
+                .create_instance(&format!("i-{i}"), "m", 1, json!({ "i": i }), None)
+                .unwrap();
+            if i == 0 {
+                first_seq = seq;
+            }
+        }
+        let first = engine
+            .wal()
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap()
+            .into_iter()
+            .find(|(seq, _, _)| *seq == first_seq)
+            .unwrap()
+            .1
+            .as_u64();
+        (engine, first)
+    }
+
+    fn manager_for(engine: Arc<StateMachineEngine>) -> Arc<ReplicationManager> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        ReplicationManager::new(ReplicationConfig::default(), engine, rx, None, None)
+    }
+
+    /// A manager whose disconnected replicas keep their floor for `secs`.
+    fn manager_with_retention(
+        engine: Arc<StateMachineEngine>,
+        secs: u64,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Arc<ReplicationManager> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let config = ReplicationConfig {
+            disconnect_retention_secs: secs,
+            ..Default::default()
+        };
+        ReplicationManager::new(config, engine, rx, metrics, None)
+    }
+
+    /// Compaction landing between the WAL read and the start-position check
+    /// must fail the catch-up: had it landed just before the read, the read
+    /// would have silently begun at a later segment, and only the check that
+    /// follows the read can tell.
+    #[tokio::test]
+    async fn catchup_read_fails_when_compaction_races_offset_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let res = mgr.read_catchup_entries(first, 1, || {
+            let wal = engine.wal();
+            assert!(wal.compact_before(wal.latest_offset().unwrap()).unwrap() >= 1);
+        });
+        assert!(res.is_err(), "catch-up read skipped compacted history");
+    }
+
+    /// Same race on the no-cursor (sequence) path.
+    #[tokio::test]
+    async fn catchup_read_fails_when_compaction_races_sequence_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, _) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let res = mgr.read_catchup_entries(0, 0, || {
+            let wal = engine.wal();
+            assert!(wal.compact_before(wal.latest_offset().unwrap()).unwrap() >= 1);
+        });
+        assert!(res.is_err(), "catch-up read skipped compacted history");
+    }
+
+    /// Without compaction the helper returns everything after the cursor.
+    #[tokio::test]
+    async fn catchup_read_returns_entries_without_compaction() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine.clone());
+        let entries = mgr.read_catchup_entries(first, 1, || {}).unwrap();
+        let all = engine
+            .wal()
+            .read_from(WalOffset::from_u64(first), None)
+            .unwrap();
+        assert_eq!(entries.first().unwrap().1.as_u64(), first);
+        assert_eq!(entries.len(), all.len());
+        assert!(entries.len() >= 300);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_none_without_replicas() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, _) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine);
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_is_min_of_registered_offsets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 0, None);
+        let a = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 10)));
+        let b_off = Arc::new(AtomicU64::new(first));
+        let b = mgr.register_floor("replica-b", b_off.clone());
+        assert_eq!(mgr.compaction_floor(), Some(first));
+        // Acks move the floor through the shared atomic.
+        b_off.store(first + 20, Ordering::Release);
+        assert_eq!(mgr.compaction_floor(), Some(first + 10));
+        drop(a);
+        assert_eq!(mgr.compaction_floor(), Some(first + 20));
+        drop(b);
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_holder_names_slowest_replica() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_for(engine);
+        assert_eq!(mgr.compaction_floor_holder(), None);
+        let _a = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 10)));
+        let _b = mgr.register_floor("replica-b", Arc::new(AtomicU64::new(first)));
+        assert_eq!(
+            mgr.compaction_floor_holder(),
+            Some(("replica-b".to_string(), first))
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_floor_source_publishes_gauge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mgr = manager_with_retention(engine, 0, Some(metrics.clone()));
+        let source = mgr.compaction_floor_source();
+        let gauge = || metrics.replication_compaction_floor_offset.get() as u64;
+
+        let reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+        assert_eq!(source(), Some(("replica-a".to_string(), first)));
+        assert_eq!(gauge(), first);
+
+        drop(reg);
+        assert_eq!(source(), None);
+        assert_eq!(gauge(), 0, "no replica connected: gauge reads 0");
+    }
+
+    /// A replica that disconnects keeps holding the floor at its last acked
+    /// offset for `disconnect_retention_secs`, then releases it.
+    #[tokio::test]
+    async fn disconnected_replica_floor_retained_within_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let mgr = manager_with_retention(engine, 2, Some(metrics.clone()));
+        let source = mgr.compaction_floor_source();
+
+        let acked = Arc::new(AtomicU64::new(first));
+        let reg = mgr.register_floor("replica-a", acked.clone());
+        acked.store(first + 5, Ordering::Release);
+        drop(reg);
+        // A write to the old handle after disconnect must not move the floor.
+        acked.store(first + 100, Ordering::Release);
+
+        assert_eq!(mgr.compaction_floor(), Some(first + 5));
+        let (holder, offset) = source().expect("retained floor");
+        assert_eq!(offset, first + 5);
+        assert!(
+            holder.starts_with("replica-a (disconnected, expires in "),
+            "holder {holder:?} should say it is a disconnected replica"
+        );
+        assert_eq!(
+            metrics.replication_compaction_floor_offset.get() as u64,
+            first + 5
+        );
+
+        // A connected replica ahead of it does not hide the retained floor.
+        let _b = mgr.register_floor("replica-b", Arc::new(AtomicU64::new(first + 50)));
+        assert_eq!(mgr.compaction_floor(), Some(first + 5));
+
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert_eq!(mgr.compaction_floor(), Some(first + 50));
+        drop(_b);
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert_eq!(mgr.compaction_floor(), None);
+        assert_eq!(source(), None);
+        assert_eq!(metrics.replication_compaction_floor_offset.get() as u64, 0);
+    }
+
+    /// Expired retained floors are pruned when a replica registers, so the
+    /// registry stays bounded even when no compaction pass reads it.
+    #[tokio::test]
+    async fn register_prunes_expired_floors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 1, None);
+        for i in 0..3 {
+            drop(mgr.register_floor(&format!("old-{i}"), Arc::new(AtomicU64::new(first))));
+        }
+        assert_eq!(mgr.replica_floors.len(), 3);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let _reg = mgr.register_floor("new", Arc::new(AtomicU64::new(first)));
+        assert_eq!(mgr.replica_floors.len(), 1);
+    }
+
+    /// A retention too large for `Instant` must not panic in `Drop` (a
+    /// double panic during unwinding would abort the process).
+    #[tokio::test]
+    async fn huge_retention_does_not_panic_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, u64::MAX, None);
+        drop(mgr.register_floor("r", Arc::new(AtomicU64::new(first))));
+        assert_eq!(mgr.compaction_floor(), Some(first));
+    }
+
+    /// A guard told to release on drop skips the retention window.
+    #[tokio::test]
+    async fn release_on_drop_skips_retention() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 300, None);
+        let mut reg = mgr.register_floor("stuck", Arc::new(AtomicU64::new(first)));
+        reg.release_if_timed_out(&std::io::Error::other("broken pipe"));
+        reg.release_if_timed_out(&std::io::Error::from(std::io::ErrorKind::TimedOut));
+        drop(reg);
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    /// `disconnect_retention_secs: 0` releases the floor on disconnect.
+    #[tokio::test]
+    async fn zero_retention_releases_immediately() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine, 0, None);
+        let reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+        assert_eq!(mgr.compaction_floor(), Some(first));
+        drop(reg);
+        assert_eq!(mgr.compaction_floor(), None);
+        assert_eq!(mgr.compaction_floor_holder(), None);
+    }
+
+    #[tokio::test]
+    async fn catchup_read_rechecks_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let wal = engine.wal();
+        let deleted = wal.compact_before(wal.latest_offset().unwrap()).unwrap();
+        assert!(deleted >= 1);
+
+        let mgr = manager_for(engine.clone());
+        let mut out: Vec<u8> = Vec::new();
+        let res = mgr.send_catchup_pass(&mut out, 1, first).await;
+        assert!(res.is_err());
+        assert!(out.is_empty());
+    }
 }

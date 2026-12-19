@@ -5,7 +5,7 @@ use parking_lot::{Mutex, RwLock};
 use rstmdb_core::instance::InstanceSnapshot;
 use rstmdb_core::{MachineRecord, RecoveryState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +45,8 @@ pub struct SnapshotStore {
     index: RwLock<HashMap<String, SnapshotMeta>>,
     /// Serializes mutations so index.json / machines.json writes never race.
     write_lock: Mutex<()>,
+    /// Successful index.json writes since open.
+    index_writes: std::sync::atomic::AtomicU64,
 }
 
 const INDEX_FILE: &str = "index.json";
@@ -126,6 +128,7 @@ impl SnapshotStore {
             dir,
             index: RwLock::new(HashMap::new()),
             write_lock: Mutex::new(()),
+            index_writes: std::sync::atomic::AtomicU64::new(0),
         };
 
         // Load existing snapshot index
@@ -152,10 +155,23 @@ impl SnapshotStore {
     /// Saves the snapshot index to disk.
     fn save_index(&self) -> Result<(), StorageError> {
         let data = serde_json::to_vec_pretty(&*self.index.read())?;
-        atomic_write(&self.dir.join(INDEX_FILE), &data)
+        atomic_write(&self.dir.join(INDEX_FILE), &data)?;
+        self.index_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Successful `index.json` writes since the store was opened. Each one
+    /// rewrites the whole index, so this shows how often bulk operations
+    /// (compaction, tombstone sweeps) pay that cost.
+    pub fn index_writes(&self) -> u64 {
+        self.index_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Creates a snapshot for an instance and persists it to disk.
+    ///
+    /// An existing snapshot of the instance at a higher WAL offset is kept:
+    /// the call returns its metadata and writes nothing.
     ///
     /// # Examples
     ///
@@ -185,6 +201,23 @@ impl SnapshotStore {
 
         let _guard = self.write_lock.lock();
 
+        // Never go backwards: a snapshot taken earlier but finishing later
+        // (a manual SNAPSHOT_INSTANCE racing a compaction pass) would replace
+        // state that compaction may already have dropped from the WAL.
+        if let Some(existing) = self.index.read().get(&snapshot.instance_id) {
+            if existing.wal_offset > snapshot.wal_offset {
+                tracing::debug!(
+                    "Kept snapshot {} for instance {} at WAL offset {}; refused older {} at {}",
+                    existing.snapshot_id,
+                    snapshot.instance_id,
+                    existing.wal_offset,
+                    snapshot.snapshot_id,
+                    snapshot.wal_offset
+                );
+                return Ok(existing.clone());
+            }
+        }
+
         // Write snapshot file
         let snapshot_path = self.snapshot_path(&snapshot.snapshot_id);
         atomic_write(&snapshot_path, &data)?;
@@ -205,7 +238,21 @@ impl SnapshotStore {
             let mut index = self.index.write();
             index.insert(snapshot.instance_id.clone(), meta.clone())
         };
-        self.save_index()?;
+        if let Err(e) = self.save_index() {
+            // Keep the in-memory index equal to the one on disk: compaction
+            // decides what WAL to delete from it.
+            {
+                let mut index = self.index.write();
+                match &previous {
+                    Some(prev) => index.insert(snapshot.instance_id.clone(), prev.clone()),
+                    None => index.remove(&snapshot.instance_id),
+                };
+            }
+            if previous.as_ref().map(|p| &p.snapshot_id) != Some(&meta.snapshot_id) {
+                let _ = fs::remove_file(&snapshot_path);
+            }
+            return Err(e);
+        }
         if let Some(prev) = previous {
             if prev.snapshot_id != meta.snapshot_id {
                 let _ = fs::remove_file(self.snapshot_path(&prev.snapshot_id));
@@ -278,22 +325,62 @@ impl SnapshotStore {
         self.index.read().values().cloned().collect()
     }
 
-    /// Deletes a snapshot.
+    /// Deletes a snapshot. See [`SnapshotStore::delete_snapshots`].
     pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<(), StorageError> {
+        self.delete_snapshots(std::slice::from_ref(&snapshot_id.to_string()))
+            .map(|_| ())
+    }
+
+    /// Deletes a batch of snapshots with a single index write. Returns how
+    /// many index entries were removed; unknown ids are ignored.
+    ///
+    /// The index is written first, so a crash (or a failed index write) never
+    /// leaves the index pointing at a missing file: on failure the in-memory
+    /// entries are restored and the error returned. Once the index is durable
+    /// the entries are gone, so file removal is best-effort: a file that
+    /// cannot be removed is logged and left behind as garbage, and the call
+    /// still returns Ok.
+    pub fn delete_snapshots(&self, snapshot_ids: &[String]) -> Result<usize, StorageError> {
         let _guard = self.write_lock.lock();
-        let snapshot_path = self.snapshot_path(snapshot_id);
-        if snapshot_path.exists() {
-            fs::remove_file(&snapshot_path)?;
-        }
-
-        // Update index
-        {
+        let ids: HashSet<&str> = snapshot_ids.iter().map(String::as_str).collect();
+        let removed: Vec<(String, SnapshotMeta)> = {
             let mut index = self.index.write();
-            index.retain(|_, meta| meta.snapshot_id != snapshot_id);
+            let keys: Vec<String> = index
+                .iter()
+                .filter(|(_, meta)| ids.contains(meta.snapshot_id.as_str()))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| index.remove_entry(&key))
+                .collect()
+        };
+        if !removed.is_empty() {
+            if let Err(e) = self.save_index() {
+                self.index.write().extend(removed);
+                return Err(e);
+            }
         }
-        self.save_index()?;
-
-        Ok(())
+        // Remove every requested file, indexed or not: an unindexed one is
+        // garbage from an earlier interrupted delete. The index no longer
+        // references these files, so a failure must not abort the rest.
+        for id in &ids {
+            // Indexed ids are generated by the store; anything else may come
+            // from a caller and must not name a path outside the directory.
+            if !is_plain_file_stem(id) {
+                tracing::warn!("Not deleting snapshot with unsafe id {:?}", id);
+                continue;
+            }
+            let path = self.snapshot_path(id);
+            if let Err(e) = remove_if_exists(&path) {
+                tracing::warn!(
+                    "Failed to remove deleted snapshot file {}: {}",
+                    path.display(),
+                    e
+                );
+            }
+        }
+        sync_dir(&self.dir);
+        Ok(removed.len())
     }
 
     /// Removes every snapshot and machines.json (FLUSH_ALL).
@@ -405,6 +492,23 @@ impl SnapshotStore {
             .unwrap_or_default())
     }
 
+    /// WAL head recorded in machines.json, or None if there is no file.
+    ///
+    /// A file that cannot be read reports offset 0 (the oldest possible),
+    /// so callers deciding whether it predates a FLUSH_ALL treat it as stale
+    /// rather than trusting it.
+    pub fn machines_wal_offset(&self) -> Option<u64> {
+        match self.read_machines_file() {
+            Ok(file) => file.map(|f| f.wal_offset),
+            Err(e) => {
+                tracing::warn!(
+                    "cannot read {MACHINES_FILE}, treating it as predating any FLUSH_ALL: {e}"
+                );
+                Some(0)
+            }
+        }
+    }
+
     fn read_machines_file(&self) -> Result<Option<MachinesFile>, StorageError> {
         let path = self.dir.join(MACHINES_FILE);
         if !path.exists() {
@@ -454,6 +558,12 @@ impl SnapshotStore {
     }
 }
 
+/// True if `id` is usable as a file stem inside the store directory: not
+/// empty, not `.`/`..`, and free of path separators and NUL.
+fn is_plain_file_stem(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +586,45 @@ mod tests {
         let loaded = store.load_snapshot("snap-1").unwrap();
         assert_eq!(loaded.instance_id, "i-1");
         assert_eq!(loaded.state, "paid");
+    }
+
+    /// Replaces index.json with a non-empty directory so it cannot be
+    /// rewritten (a stand-in for ENOSPC/EIO on the index write).
+    fn block_index(dir: &std::path::Path) {
+        let index = dir.join(INDEX_FILE);
+        let _ = fs::remove_file(&index);
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("blocker"), b"x").unwrap();
+    }
+
+    /// A failed index write must leave the in-memory index as it was:
+    /// compaction trusts it to match what is on disk.
+    #[test]
+    fn create_snapshot_rolls_back_when_index_write_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let i1 = Instance::new("i-1", "order", 1, "a", json!({}), 5);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&i1, "snap-1"))
+            .unwrap();
+
+        block_index(dir.path());
+        let newer = Instance::new("i-1", "order", 1, "b", json!({}), 9);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-2"))
+            .is_err());
+        let fresh = Instance::new("i-2", "order", 1, "a", json!({}), 7);
+        assert!(store
+            .create_snapshot(&InstanceSnapshot::from_instance(&fresh, "snap-3"))
+            .is_err());
+
+        let meta = store.get_snapshot_meta("i-1").unwrap();
+        assert_eq!((meta.snapshot_id.as_str(), meta.wal_offset), ("snap-1", 5));
+        assert!(store.get_snapshot_meta("i-2").is_none());
+        assert_eq!(store.min_wal_offset(), Some(5));
+        assert!(dir.path().join("snap-1.snap").exists());
+        assert!(!dir.path().join("snap-2.snap").exists());
+        assert!(!dir.path().join("snap-3.snap").exists());
     }
 
     #[test]
@@ -517,6 +666,40 @@ mod tests {
         }
         assert!(!dir.path().join("snap-1.snap").exists());
         assert!(dir.path().join("snap-2.snap").exists());
+    }
+
+    #[test]
+    fn test_older_snapshot_never_replaces_newer() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let newer = Instance::new("i-1", "order", 1, "paid", json!({}), 20);
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-new"))
+            .unwrap();
+
+        // A snapshot taken earlier (lower offset) finishing later is refused
+        // without error; the newer one is kept on disk and in the index.
+        let older = Instance::new("i-1", "order", 1, "created", json!({}), 5);
+        let meta = store
+            .create_snapshot(&InstanceSnapshot::from_instance(&older, "snap-old"))
+            .unwrap();
+        assert_eq!(meta.snapshot_id, "snap-new");
+        assert_eq!(meta.wal_offset, 20);
+        assert_eq!(store.get_snapshot_meta("i-1").unwrap().wal_offset, 20);
+        assert!(dir.path().join("snap-new.snap").exists());
+        assert!(!dir.path().join("snap-old.snap").exists());
+
+        let reopened = SnapshotStore::open(dir.path()).unwrap();
+        let latest = reopened.get_latest_snapshot("i-1").unwrap().unwrap();
+        assert_eq!(latest.snapshot_id, "snap-new");
+        assert_eq!(latest.state, "paid");
+
+        // Equal or higher offsets still replace it.
+        let same = Instance::new("i-1", "order", 1, "shipped", json!({}), 20);
+        let meta = store
+            .create_snapshot(&InstanceSnapshot::from_instance(&same, "snap-same"))
+            .unwrap();
+        assert_eq!(meta.snapshot_id, "snap-same");
     }
 
     #[test]
@@ -711,5 +894,179 @@ mod tests {
         assert_eq!(without.len(), 2);
         assert!(without.contains(&"i-2".to_string()));
         assert!(without.contains(&"i-3".to_string()));
+    }
+
+    fn snapshot_n(store: &SnapshotStore, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let instance =
+                    Instance::new(format!("i-{i}"), "order", 1, "s", json!({}), i as u64);
+                let id = format!("snap-{i}");
+                store
+                    .create_snapshot(&InstanceSnapshot::from_instance(&instance, id.clone()))
+                    .unwrap();
+                id
+            })
+            .collect()
+    }
+
+    /// A snapshot id that is not a plain file name never reaches the file
+    /// system: deleting "../x" must not remove a file outside the store.
+    #[test]
+    fn delete_snapshots_ignores_ids_that_are_not_file_names() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path().join("snaps")).unwrap();
+        let ids = snapshot_n(&store, 1);
+        let outside = dir.path().join("victim.snap");
+        std::fs::write(&outside, b"keep").unwrap();
+
+        let bad = [
+            "../victim".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "..".to_string(),
+            String::new(),
+        ];
+        assert_eq!(store.delete_snapshots(&bad).unwrap(), 0);
+        assert!(outside.exists(), "deleted a file outside the store");
+        assert!(store.get_snapshot_meta("i-0").is_some());
+
+        assert_eq!(store.delete_snapshots(&ids).unwrap(), 1);
+    }
+
+    #[test]
+    fn delete_snapshots_removes_indexed_snapshots() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 10);
+
+        let removed = store.delete_snapshots(&ids[..7]).unwrap();
+        assert_eq!(removed, 7);
+        assert_eq!(store.snapshot_count(), 3);
+        for id in &ids[..7] {
+            assert!(!dir.path().join(format!("{id}.snap")).exists());
+        }
+        // Unknown and already-deleted ids are ignored.
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 0);
+        assert_eq!(store.delete_snapshots(&["nope".to_string()]).unwrap(), 0);
+        drop(store);
+
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        let mut left: Vec<String> = state
+            .snapshots
+            .iter()
+            .map(|s| s.snapshot_id.clone())
+            .collect();
+        left.sort();
+        assert_eq!(left, ids[7..].to_vec());
+    }
+
+    #[test]
+    fn delete_snapshot_delegates_to_batch() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 2);
+        store.delete_snapshot(&ids[0]).unwrap();
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+        assert!(!dir.path().join(format!("{}.snap", ids[0])).exists());
+    }
+
+    #[test]
+    fn leftover_snap_file_not_in_index_is_harmless() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 2);
+        // A crash after the index write but before file removal leaves the
+        // file behind with no index entry.
+        let orphan = dir.path().join(format!("{}.snap", ids[0]));
+        let bytes = fs::read(&orphan).unwrap();
+        store.delete_snapshots(&ids[..1]).unwrap();
+        fs::write(&orphan, bytes).unwrap();
+        drop(store);
+
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].snapshot_id, ids[1]);
+    }
+
+    /// The index is written before any file is removed: when that write
+    /// fails, every file (and the in-memory index) is left as it was, so no
+    /// indexed snapshot ever points at a missing file. The blocker works for
+    /// privileged users too, unlike a read-only directory.
+    #[test]
+    fn delete_snapshots_restores_index_when_index_write_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 3);
+        let saved = fs::read(dir.path().join(INDEX_FILE)).unwrap();
+
+        block_index(dir.path());
+        assert!(store.delete_snapshots(&ids[..2]).is_err());
+        assert_eq!(store.snapshot_count(), 3);
+        for id in &ids {
+            assert!(
+                dir.path().join(format!("{id}.snap")).exists(),
+                "{id}.snap removed before the index write succeeded"
+            );
+        }
+
+        // Retried once the index is writable again, the delete goes through.
+        fs::remove_dir_all(dir.path().join(INDEX_FILE)).unwrap();
+        fs::write(dir.path().join(INDEX_FILE), saved).unwrap();
+        assert_eq!(store.delete_snapshots(&ids[..2]).unwrap(), 2);
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+    }
+
+    /// Deleting many snapshots costs one index write, not one per snapshot.
+    #[test]
+    fn delete_snapshots_writes_the_index_once() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 10);
+        let before = store.index_writes();
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 7);
+        assert_eq!(store.index_writes() - before, 1);
+        // Nothing indexed to remove: no write at all.
+        assert_eq!(store.delete_snapshots(&ids[..7]).unwrap(), 0);
+        assert_eq!(store.index_writes() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_snapshots_succeeds_when_file_removal_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let ids = snapshot_n(&store, 3);
+
+        // A non-empty directory in place of a .snap file makes remove_file
+        // fail after the index write.
+        let stuck = dir.path().join(format!("{}.snap", ids[1]));
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        File::create(stuck.join("pin")).unwrap();
+        // Some privileged setups can unlink directories; skip there.
+        let probe = dir.path().join("probe-dir");
+        fs::create_dir(&probe).unwrap();
+        File::create(probe.join("pin")).unwrap();
+        if fs::remove_file(&probe).is_ok() {
+            return;
+        }
+
+        assert_eq!(store.delete_snapshots(&ids[..2]).unwrap(), 2);
+        assert_eq!(store.snapshot_count(), 1);
+        assert!(store.get_snapshot_meta("i-0").is_none());
+        assert!(store.get_snapshot_meta("i-1").is_none());
+        assert!(!dir.path().join(format!("{}.snap", ids[0])).exists());
+        drop(store);
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let state = store.load_recovery_state().unwrap();
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].instance_id, "i-2");
     }
 }

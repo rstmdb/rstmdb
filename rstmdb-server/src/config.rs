@@ -233,6 +233,11 @@ pub struct StorageConfig {
     pub allow_flush_all: bool,
     /// Maximum idempotency keys kept per instance (0 = unlimited).
     pub max_idempotency_keys_per_instance: usize,
+    /// Seconds a soft-deleted instance (tombstone) is kept before the
+    /// periodic sweep purges it (0 = keep forever). When unset, the
+    /// effective value depends on `allow_instance_recreate`; see
+    /// [`StorageConfig::effective_tombstone_retention_secs`].
+    pub tombstone_retention_secs: Option<u64>,
 }
 
 /// Fsync policy for WAL writes.
@@ -259,11 +264,30 @@ impl Default for StorageConfig {
             allow_instance_recreate: true,
             allow_flush_all: false,
             max_idempotency_keys_per_instance: 1000,
+            tombstone_retention_secs: None,
         }
     }
 }
 
+/// Default tombstone retention when re-creation is allowed (24 h).
+pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 86400;
+
 impl StorageConfig {
+    /// Tombstone retention the server actually uses, in seconds (0 = forever).
+    ///
+    /// An explicit `tombstone_retention_secs` always wins. When it is unset,
+    /// retention is 24 h if `allow_instance_recreate` is true, and forever
+    /// otherwise: purging a tombstone frees its id for a new CREATE, which
+    /// would break the "never reuse an id" guarantee that disabling
+    /// re-creation asks for.
+    pub fn effective_tombstone_retention_secs(&self) -> u64 {
+        match self.tombstone_retention_secs {
+            Some(secs) => secs,
+            None if self.allow_instance_recreate => DEFAULT_TOMBSTONE_RETENTION_SECS,
+            None => 0,
+        }
+    }
+
     fn apply_env_overrides(&mut self) {
         self.apply_overrides_from(|key| std::env::var(key).ok());
     }
@@ -306,6 +330,12 @@ impl StorageConfig {
         if let Some(max) = get("RSTMDB_MAX_IDEMPOTENCY_KEYS_PER_INSTANCE") {
             if let Ok(n) = max.parse() {
                 self.max_idempotency_keys_per_instance = n;
+            }
+        }
+
+        if let Some(secs) = get("RSTMDB_TOMBSTONE_RETENTION_SECS") {
+            if let Ok(n) = secs.parse() {
+                self.tombstone_retention_secs = Some(n);
             }
         }
 
@@ -574,7 +604,17 @@ pub struct ReplicationConfig {
     pub tls_ca_path: Option<PathBuf>,
     /// Skip TLS verification (insecure — for development only).
     pub tls_insecure: bool,
+    /// Primary only: how long (seconds) a disconnected replica's last acked
+    /// position keeps holding back WAL compaction, so a brief disconnect
+    /// (network blip, restart) does not cost it its segments. 0 releases the
+    /// position as soon as the connection ends.
+    pub disconnect_retention_secs: u64,
 }
+
+/// Upper bound for `replication.disconnect_retention_secs` (7 days). The
+/// window covers blips and restarts; a larger value is almost certainly a
+/// mistake, and an unbounded one could overflow when added to a clock.
+pub const MAX_DISCONNECT_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
 impl Default for ReplicationConfig {
     fn default() -> Self {
@@ -597,6 +637,7 @@ impl Default for ReplicationConfig {
             tls_enabled: false,
             tls_ca_path: None,
             tls_insecure: false,
+            disconnect_retention_secs: 300,
         }
     }
 }
@@ -699,6 +740,22 @@ impl ReplicationConfig {
         if let Ok(v) = std::env::var("RSTMDB_REPL_TLS_INSECURE") {
             self.tls_insecure = v == "1" || v.to_lowercase() == "true";
         }
+
+        if let Ok(s) = std::env::var("RSTMDB_REPL_DISCONNECT_RETENTION_SECS") {
+            if let Ok(v) = s.parse() {
+                self.disconnect_retention_secs = v;
+            }
+        }
+    }
+
+    /// Returns the disconnected-replica floor retention as Duration, capped
+    /// at [`MAX_DISCONNECT_RETENTION_SECS`] (which `validate` enforces) so
+    /// adding it to a clock can never overflow, even unvalidated.
+    pub fn disconnect_retention(&self) -> Duration {
+        Duration::from_secs(
+            self.disconnect_retention_secs
+                .min(MAX_DISCONNECT_RETENTION_SECS),
+        )
     }
 
     /// Returns the sync timeout as Duration.
@@ -792,6 +849,12 @@ impl ReplicationConfig {
             return Err(ConfigError::ValidationError(
                 "sync replication mode requires sync_replicas > 0".to_string(),
             ));
+        }
+        if self.disconnect_retention_secs > MAX_DISCONNECT_RETENTION_SECS {
+            return Err(ConfigError::ValidationError(format!(
+                "replication.disconnect_retention_secs must be at most {} (7 days), got {}",
+                MAX_DISCONNECT_RETENTION_SECS, self.disconnect_retention_secs
+            )));
         }
         Ok(())
     }
@@ -900,6 +963,7 @@ mod tests {
         assert!(config.upstream.is_none());
         assert_eq!(config.sync_replicas, 1);
         assert_eq!(config.sync_timeout_ms, 5000);
+        assert_eq!(config.disconnect_retention_secs, 300);
         assert!(config.is_standalone());
         assert!(!config.is_primary());
         assert!(!config.is_replica());
@@ -923,6 +987,18 @@ mod tests {
         config.mode = ReplicationMode::Sync;
         config.sync_replicas = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_disconnect_retention_upper_bound() {
+        let mut config = ReplicationConfig {
+            disconnect_retention_secs: MAX_DISCONNECT_RETENTION_SECS,
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        config.disconnect_retention_secs = MAX_DISCONNECT_RETENTION_SECS + 1;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("disconnect_retention_secs"), "{err}");
     }
 
     #[test]
@@ -1042,6 +1118,94 @@ mod tests {
         let mut storage = StorageConfig::default();
         storage.apply_overrides_from(env("not-a-number"));
         assert_eq!(storage.max_idempotency_keys_per_instance, 1000);
+    }
+
+    #[test]
+    fn test_tombstone_retention_default() {
+        assert_eq!(StorageConfig::default().tombstone_retention_secs, None);
+        assert_eq!(Config::default().storage.tombstone_retention_secs, None);
+        assert_eq!(
+            Config::default()
+                .storage
+                .effective_tombstone_retention_secs(),
+            86400
+        );
+    }
+
+    #[test]
+    fn test_tombstone_retention_unset_follows_recreate_flag() {
+        let mut storage = StorageConfig {
+            allow_instance_recreate: true,
+            ..StorageConfig::default()
+        };
+        assert_eq!(storage.effective_tombstone_retention_secs(), 86400);
+
+        // Re-creation disabled: keep tombstones forever so ids are never reused.
+        storage.allow_instance_recreate = false;
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
+    }
+
+    #[test]
+    fn test_tombstone_retention_explicit_value_wins() {
+        let mut storage = StorageConfig {
+            allow_instance_recreate: false,
+            tombstone_retention_secs: Some(3600),
+            ..StorageConfig::default()
+        };
+        assert_eq!(storage.effective_tombstone_retention_secs(), 3600);
+
+        storage.allow_instance_recreate = true;
+        storage.tombstone_retention_secs = Some(0);
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
+    }
+
+    #[test]
+    fn test_tombstone_retention_env_override() {
+        let env = |value: &'static str| {
+            move |key: &str| (key == "RSTMDB_TOMBSTONE_RETENTION_SECS").then(|| value.to_string())
+        };
+
+        let mut storage = StorageConfig::default();
+        storage.apply_overrides_from(env("0"));
+        assert_eq!(storage.tombstone_retention_secs, Some(0));
+        assert_eq!(storage.effective_tombstone_retention_secs(), 0);
+
+        // An explicit env value wins even with re-creation disabled.
+        let mut storage = StorageConfig {
+            allow_instance_recreate: false,
+            ..StorageConfig::default()
+        };
+        storage.apply_overrides_from(env("7200"));
+        assert_eq!(storage.tombstone_retention_secs, Some(7200));
+        assert_eq!(storage.effective_tombstone_retention_secs(), 7200);
+
+        let mut storage = StorageConfig::default();
+        storage.apply_overrides_from(env("not-a-number"));
+        assert_eq!(storage.tombstone_retention_secs, None);
+        assert_eq!(storage.effective_tombstone_retention_secs(), 86400);
+    }
+
+    #[test]
+    fn test_tombstone_retention_from_yaml() {
+        let cfg: Config =
+            serde_norway::from_str("storage: { tombstone_retention_secs: 3600 }\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, Some(3600));
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 3600);
+
+        let cfg: Config = serde_norway::from_str("storage:\n  data_dir: ./d\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, None);
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 86400);
+
+        let cfg: Config =
+            serde_norway::from_str("storage:\n  allow_instance_recreate: false\n").unwrap();
+        assert_eq!(cfg.storage.tombstone_retention_secs, None);
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 0);
+
+        let cfg: Config = serde_norway::from_str(
+            "storage:\n  allow_instance_recreate: false\n  tombstone_retention_secs: 3600\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.effective_tombstone_retention_secs(), 3600);
     }
 
     #[test]

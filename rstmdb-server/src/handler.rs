@@ -700,6 +700,7 @@ impl CommandHandler {
                 "primary_sequence": client.primary_sequence(),
                 "lag_entries": client.lag_entries(),
                 "lag_seconds": client.lag_seconds(),
+                "halted": client.halted(),
             }));
         }
 
@@ -1273,6 +1274,13 @@ impl CommandHandler {
             .as_str()
             .ok_or_else(|| ServerError::InvalidRequest("missing instance_id".to_string()))?;
 
+        // Snapshot store writes stay out of compaction passes and hot-backup
+        // staging: a pass computes its boundary from the store, so a snapshot
+        // written mid-pass could leave the store behind what it then deletes.
+        // Taken before reading the instance so the snapshot is never older
+        // than one a pass already wrote (the store also refuses that).
+        let _held = self.compaction_gate.get().map(|g| g.lock());
+
         let instance = self.engine.get_instance(instance_id)?;
         let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
 
@@ -1280,6 +1288,8 @@ impl CommandHandler {
         if let Some(store) = &self.snapshot_store {
             let snapshot = InstanceSnapshot::from_instance(&instance, &snapshot_id)
                 .with_idempotency(self.engine.idempotency_records(instance_id));
+            // Never persist a snapshot ahead of the WAL entries it covers.
+            self.engine.wal().sync()?;
             let meta = store.create_snapshot(&snapshot)?;
 
             Ok(json!({
@@ -1413,7 +1423,17 @@ impl CommandHandler {
         } else {
             crate::compaction::SnapshotMode::MissingOnly
         };
-        let pass = crate::compaction::snapshot_and_compact(&self.engine, snapshot_store, mode)?;
+        // Keep the segments connected replicas still need (primary only).
+        let replicas = self
+            .replication_manager
+            .get()
+            .map(|m| m.compaction_floor_source());
+        let pass = crate::compaction::snapshot_and_compact_for_replicas(
+            &self.engine,
+            snapshot_store,
+            mode,
+            replicas.as_ref(),
+        )?;
         let snapshots_created = pass.snapshots_created;
         let segments_deleted = pass.segments_deleted;
         // Estimate bytes reclaimed (segment_size * deleted_count)
@@ -3028,6 +3048,7 @@ mod tests {
             &engine,
             &store,
             crate::compaction::SnapshotMode::Changed,
+            || None,
         )
         .unwrap();
         assert_eq!(store.snapshot_count(), 1);
@@ -3053,6 +3074,134 @@ mod tests {
         .unwrap();
         assert_eq!(engine.instance_count(), 0);
         assert!(engine.get_machine("order", 1).is_err());
+    }
+
+    /// Engine with one instance, a snapshot store and a handler over both.
+    fn snapshot_fixture() -> (TempDir, Arc<SnapshotStore>, CommandHandler) {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StateMachineEngine::new(
+                WalConfig::new(dir.path().join("wal"))
+                    .with_segment_size(4096)
+                    .with_fsync_policy(FsyncPolicy::EveryWrite),
+            )
+            .unwrap(),
+        );
+        engine
+            .put_machine(
+                "order",
+                1,
+                &json!({"states": ["created"], "initial": "created", "transitions": []}),
+            )
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        let store = Arc::new(SnapshotStore::open(dir.path().join("snapshots")).unwrap());
+        let handler = CommandHandler::with_snapshot_store_and_auth(
+            engine,
+            store.clone(),
+            &AuthConfig::default(),
+        );
+        (dir, store, handler)
+    }
+
+    /// SNAPSHOT_INSTANCE syncs the WAL before persisting the snapshot, so the
+    /// snapshot is never durable ahead of the entries it covers.
+    #[test]
+    fn test_snapshot_instance_syncs_wal_first() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StateMachineEngine::new(
+                WalConfig::new(dir.path().join("wal")).with_fsync_policy(FsyncPolicy::Never),
+            )
+            .unwrap(),
+        );
+        engine
+            .put_machine(
+                "order",
+                1,
+                &json!({"states": ["created"], "initial": "created", "transitions": []}),
+            )
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        let store = Arc::new(SnapshotStore::open(dir.path().join("snapshots")).unwrap());
+        let handler = CommandHandler::with_snapshot_store_and_auth(
+            engine.clone(),
+            store,
+            &AuthConfig::default(),
+        );
+        let before = engine.wal().stats().fsyncs;
+        let mut session = test_session();
+        let response = handler.handle(
+            &mut session,
+            &Request::new("1", Operation::SnapshotInstance)
+                .with_params(json!({ "instance_id": "i-1" })),
+        );
+        assert!(response.is_ok());
+        assert!(engine.wal().stats().fsyncs > before);
+    }
+
+    /// A manual snapshot built from older state than the store already holds
+    /// (it read the instance before a compaction pass wrote a newer snapshot)
+    /// must not replace it: that pass may have compacted the entries between.
+    #[test]
+    fn test_snapshot_instance_never_replaces_newer_snapshot() {
+        let (_dir, store, handler) = snapshot_fixture();
+        let mut newer = handler.engine.get_instance("i-1").unwrap();
+        newer.last_wal_offset += 1_000_000;
+        store
+            .create_snapshot(&InstanceSnapshot::from_instance(&newer, "snap-newer"))
+            .unwrap();
+
+        let mut session = test_session();
+        let response = handler.handle(
+            &mut session,
+            &Request::new("1", Operation::SnapshotInstance)
+                .with_params(json!({ "instance_id": "i-1" })),
+        );
+        let result = response.result.expect("snapshot must succeed");
+        assert_eq!(result["snapshot_id"], "snap-newer");
+        assert_eq!(result["wal_offset"], newer.last_wal_offset);
+        let meta = store.get_snapshot_meta("i-1").unwrap();
+        assert_eq!(meta.snapshot_id, "snap-newer");
+        assert_eq!(meta.wal_offset, newer.last_wal_offset);
+    }
+
+    /// SNAPSHOT_INSTANCE writes the snapshot store, so it must not run inside
+    /// a compaction pass (or hot-backup staging): it waits for the gate.
+    #[test]
+    fn test_snapshot_instance_waits_for_compaction_gate() {
+        let (_dir, store, handler) = snapshot_fixture();
+        let gate = Arc::new(PlMutex::new(()));
+        handler.set_compaction_gate(gate.clone());
+
+        let held = gate.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut session = test_session();
+                let response = handler.handle(
+                    &mut session,
+                    &Request::new("1", Operation::SnapshotInstance)
+                        .with_params(json!({ "instance_id": "i-1" })),
+                );
+                tx.send(response.is_ok()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "SNAPSHOT_INSTANCE ran while the compaction gate was held"
+            );
+            assert_eq!(store.snapshot_count(), 0);
+            drop(held);
+            assert!(rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("SNAPSHOT_INSTANCE never finished after the gate was released"));
+        });
+        assert_eq!(store.snapshot_count(), 1);
     }
 
     #[test]
@@ -3088,6 +3237,7 @@ mod tests {
             &engine,
             &store,
             crate::compaction::SnapshotMode::Changed,
+            || None,
         )
         .unwrap();
         assert_eq!(pass.snapshots_created, 1);
@@ -3530,6 +3680,8 @@ mod tests {
         assert_eq!(result["primary_sequence"], 0);
         assert_eq!(result["lag_entries"], 0);
         assert_eq!(result["lag_seconds"].as_f64().unwrap(), 0.0);
+        // Not halted: the field is present and null.
+        assert!(result.get("halted").unwrap().is_null());
     }
 
     #[test]

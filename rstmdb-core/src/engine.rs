@@ -191,15 +191,22 @@ pub struct StateMachineEngine {
     /// Write-ahead log.
     wal: Arc<Wal>,
 
-    /// Mutations hold it shared from WAL append to memory update; FLUSH_ALL
-    /// holds it exclusively, so no write straddles the FlushAll marker.
+    /// Every write path must hold this gate (shared or exclusive) from its
+    /// WAL append until the in-memory update is visible. FLUSH_ALL and atomic
+    /// batches hold it exclusively, so no write straddles the FlushAll
+    /// marker; [`Self::quiesced_wal_head`] takes it exclusively so that every
+    /// entry before the head it returns is already in memory. A write path
+    /// that skips the gate can have its entry before that head but missing
+    /// from the snapshots of the pass, and compaction would then delete an
+    /// entry recovery needs.
     write_gate: RwLock<()>,
 
     /// Whether to allow re-creating deleted instances with the same ID.
     allow_instance_recreate: bool,
 
-    /// Offset of the last FlushAll marker found in the WAL at recovery.
-    last_flush_offset: Option<u64>,
+    /// Offset of the last FlushAll marker: found in the WAL at recovery, or
+    /// written by `flush_all` since.
+    last_flush_offset: RwLock<Option<u64>>,
 }
 
 impl StateMachineEngine {
@@ -261,10 +268,11 @@ impl StateMachineEngine {
             write_gate: RwLock::new(()),
             allow_instance_recreate: true,
             max_idempotency_keys: options.max_idempotency_keys,
-            last_flush_offset: None,
+            last_flush_offset: RwLock::new(None),
         };
 
-        engine.last_flush_offset = engine.restore(recovery)?;
+        let flush_offset = engine.restore(recovery)?;
+        *engine.last_flush_offset.get_mut() = flush_offset;
 
         Ok(engine)
     }
@@ -543,9 +551,19 @@ impl StateMachineEngine {
                 }
             }
 
-            WalEntry::DeleteInstance { instance_id, .. } => {
+            WalEntry::DeleteInstance {
+                instance_id,
+                deleted_at,
+                ..
+            } => {
                 if let Some(instance_lock) = self.instances.get(&instance_id) {
                     let mut instance = instance_lock.write();
+                    if !instance.is_deleted() {
+                        // Entries written before the field existed carry no
+                        // time: use the replay time (errs late, never early).
+                        instance.deleted_at =
+                            Some(deleted_at.unwrap_or_else(crate::instance::now_ms));
+                    }
                     instance.instance_state = crate::instance::InstanceState::Deleted;
                     instance.last_wal_offset = offset;
                 }
@@ -786,15 +804,10 @@ impl StateMachineEngine {
                 ValidatedCreateInstance::Create {
                     initial_ctx,
                     create_hash,
-                    recreate_deleted,
-                } => (initial_ctx, create_hash, recreate_deleted),
+                } => (initial_ctx, create_hash),
             }
         };
-        let (initial_ctx, create_hash, recreate_deleted) = validated;
-
-        if recreate_deleted {
-            self.instances.remove(instance_id);
-        }
+        let (initial_ctx, create_hash) = validated;
 
         // Get machine definition
         let definition = self.get_machine(machine, version)?;
@@ -825,7 +838,10 @@ impl StateMachineEngine {
         // A (re)created instance starts with a fresh idempotency scope.
         self.idempotency_cache.remove(instance_id);
 
-        // Store
+        // Store. A recreate replaces the tombstone in one shard-locked insert,
+        // so the id is never absent: a compaction scan that missed it would
+        // not account for the tombstone's snapshot. If the append above
+        // failed, the tombstone is still in place.
         self.instances
             .insert(instance_id.to_string(), RwLock::new(instance.clone()));
 
@@ -1070,15 +1086,17 @@ impl StateMachineEngine {
             return Ok(instance.last_wal_offset);
         }
 
-        // Write to WAL
+        // Write to WAL, with the delete time: replay and replicas keep it.
+        let deleted_at = crate::instance::now_ms();
         let entry = WalEntry::DeleteInstance {
             instance_id: instance_id.to_string(),
             idempotency_key: idempotency_key.map(|s| s.to_string()),
+            deleted_at: Some(deleted_at),
         };
         let (_, offset) = self.wal.append(&entry)?;
 
         // Update instance
-        instance.soft_delete(offset.as_u64());
+        instance.soft_delete_at(offset.as_u64(), deleted_at);
 
         Ok(offset.as_u64())
     }
@@ -1260,6 +1278,7 @@ impl StateMachineEngine {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let (_, offset) = self.wal.append(&WalEntry::FlushAll { timestamp })?;
+        *self.last_flush_offset.write() = Some(offset.as_u64());
 
         // The marker is in the WAL now and recovery will honour it, so memory
         // follows it even if the fsync below fails.
@@ -1352,14 +1371,102 @@ impl StateMachineEngine {
         self.instances.len()
     }
 
+    /// `(live, tombstones)` in one pass, without cloning instances. For
+    /// gauges refreshed periodically.
+    pub fn instance_counts(&self) -> (usize, usize) {
+        let mut live = 0;
+        let mut tombstones = 0;
+        for entry in self.instances.iter() {
+            if entry.value().read().is_deleted() {
+                tombstones += 1;
+            } else {
+                live += 1;
+            }
+        }
+        (live, tombstones)
+    }
+
+    /// Number of soft-deleted instances (tombstones) still held in memory.
+    pub fn tombstone_count(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|e| e.value().read().is_deleted())
+            .count()
+    }
+
+    /// True for live instances and tombstones.
+    pub fn contains_instance(&self, instance_id: &str) -> bool {
+        self.instances.contains_key(instance_id)
+    }
+
+    /// Ids of tombstones whose `deleted_at <= cutoff_ms`. Scans without the
+    /// write gate; callers re-check through [`Self::purge_tombstone_ids`].
+    pub fn expired_tombstones(&self, cutoff_ms: i64) -> Vec<String> {
+        self.instances
+            .iter()
+            .filter(|e| tombstone_expired(&e.value().read(), cutoff_ms))
+            .map(|e| e.key().clone())
+            .collect()
+    }
+
+    /// Remove tombstones whose `deleted_at <= cutoff_ms`, along with their
+    /// idempotency cache entries. Returns the number removed.
+    pub fn purge_tombstones(&self, cutoff_ms: i64) -> usize {
+        self.purge_tombstone_ids(&self.expired_tombstones(cutoff_ms), cutoff_ms)
+    }
+
+    /// Removes those of `ids` that are still tombstones expired at
+    /// `cutoff_ms`, with their idempotency cache entries. Returns the number
+    /// removed.
+    ///
+    /// The write gate is taken exclusively, and only in batches of
+    /// 1024 ids, so a mass expiry pauses client writes and
+    /// replication apply briefly and repeatedly rather than for the whole
+    /// purge. Each id is re-checked atomically inside `remove_if` (it may
+    /// have been re-created since).
+    pub fn purge_tombstone_ids(&self, ids: &[String], cutoff_ms: i64) -> usize {
+        let mut removed = 0;
+        for batch in ids.chunks(PURGE_BATCH) {
+            let _gate = self.write_gate.write();
+            for id in batch {
+                let gone = self
+                    .instances
+                    .remove_if(id, |_, lock| tombstone_expired(&lock.read(), cutoff_ms))
+                    .is_some();
+                if gone {
+                    self.idempotency_cache.remove(id);
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     // =========================================================================
     // WAL Access
     // =========================================================================
 
-    /// Offset of the last FLUSH_ALL marker seen during recovery. Snapshot
-    /// store state older than it is stale and should be discarded.
+    /// Offset of the last FLUSH_ALL marker, whether found during recovery or
+    /// written by [`Self::flush_all`] since. Snapshot store state at or before
+    /// it is stale and should be discarded.
     pub fn last_flush_offset(&self) -> Option<u64> {
-        self.last_flush_offset
+        *self.last_flush_offset.read()
+    }
+
+    /// WAL head once every in-flight mutation has finished updating memory.
+    ///
+    /// Mechanism: every write path holds `write_gate` (shared or exclusive)
+    /// from its WAL append until its in-memory update is visible. Taking the
+    /// gate exclusively here waits for those writers to finish and keeps new
+    /// ones out while the head is read, so every entry before the returned
+    /// head is already visible in memory (machine definitions, instances).
+    /// Snapshot passes use it as the point their persisted state reflects:
+    /// a write path that appended without holding the gate could be before
+    /// this head yet missing from the pass's snapshots, and compaction would
+    /// delete an entry recovery needs.
+    pub fn quiesced_wal_head(&self) -> Option<u64> {
+        let _write = self.write_gate.write();
+        self.wal.latest_offset().map(|o| o.as_u64())
     }
 
     /// Returns a reference to the WAL.
@@ -1620,7 +1727,6 @@ enum ValidatedCreateInstance {
     Create {
         initial_ctx: Value,
         create_hash: Option<String>,
-        recreate_deleted: bool,
     },
 }
 
@@ -1662,20 +1768,18 @@ fn validate_create_instance(
         }
     }
 
-    let recreate_deleted = match existing {
-        Some(existing_inst) if existing_inst.deleted && allow_instance_recreate => true,
-        Some(_) => {
+    // A deleted id may be recreated (the new instance replaces the tombstone).
+    if let Some(existing_inst) = existing {
+        if !(existing_inst.deleted && allow_instance_recreate) {
             return Err(CoreError::InstanceExists {
                 instance_id: instance_id.to_string(),
             });
         }
-        None => false,
-    };
+    }
 
     Ok(ValidatedCreateInstance::Create {
         initial_ctx,
         create_hash,
-        recreate_deleted,
     })
 }
 
@@ -1802,7 +1906,6 @@ impl<'a> BatchPlan<'a> {
                     ValidatedCreateInstance::Create {
                         initial_ctx,
                         create_hash,
-                        ..
                     } => (initial_ctx, create_hash),
                 };
                 let definition = self.definition(machine, *version).ok_or_else(|| {
@@ -1979,6 +2082,14 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
         }
         _ => ctx.clone(),
     }
+}
+
+/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
+/// Tombstones purged per exclusive write-gate acquisition.
+const PURGE_BATCH: usize = 1024;
+
+fn tombstone_expired(instance: &Instance, cutoff_ms: i64) -> bool {
+    instance.is_deleted() && instance.deleted_at.is_some_and(|t| t <= cutoff_ms)
 }
 
 #[cfg(test)]
@@ -2471,6 +2582,39 @@ mod tests {
             .with_segment_size(4096)
             .with_fsync_policy(FsyncPolicy::EveryWrite);
         StateMachineEngine::new(config).unwrap()
+    }
+
+    /// A delete written before entries carried a time is stamped with the
+    /// replay time (errs late, never early).
+    #[test]
+    fn replayed_legacy_delete_sets_deleted_at() {
+        let (dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("i-1", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .wal()
+            .append(&WalEntry::DeleteInstance {
+                instance_id: "i-1".to_string(),
+                idempotency_key: None,
+                deleted_at: None,
+            })
+            .unwrap();
+        drop(engine);
+
+        let before = crate::instance::now_ms();
+        let engine = reopen(&dir);
+        let tombstone = engine
+            .instances_for_snapshot()
+            .into_iter()
+            .map(|(i, _)| i)
+            .find(|i| i.id == "i-1")
+            .expect("tombstone present");
+        assert!(tombstone.is_deleted());
+        assert!(tombstone.deleted_at.unwrap() >= before);
     }
 
     #[test]
@@ -3739,6 +3883,45 @@ mod tests {
         assert_eq!(result.to_state, "paid");
     }
 
+    /// Compaction scans `instances` concurrently with writers; a recreate
+    /// must replace the tombstone in place, never leave the id absent (the
+    /// scan would miss it and compact past its tombstone's history).
+    #[test]
+    fn test_recreate_never_leaves_id_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("x", "order", 1, json!({}), None)
+            .unwrap();
+        let done = AtomicBool::new(false);
+        let missing = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    if !engine.instances.contains_key("x") {
+                        missing.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            for i in 0..200 {
+                engine.delete_instance("x", None).unwrap();
+                engine
+                    .create_instance("x", "order", 1, json!({"i": i}), None)
+                    .unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            !missing.load(Ordering::SeqCst),
+            "recreate left the id absent from the instance map"
+        );
+        assert_eq!(engine.get_instance("x").unwrap().ctx, json!({"i": 199}));
+    }
+
     #[test]
     fn test_recreate_deleted_instance_disallowed() {
         let dir = TempDir::new().unwrap();
@@ -3993,6 +4176,17 @@ mod tests {
         assert!(engine.get_instance("old").is_err());
         assert!(engine.get_machine("order", 1).is_err());
         assert_eq!(engine.last_flush_offset(), Some(flushed.wal_offset));
+    }
+
+    #[test]
+    fn test_flush_all_updates_last_flush_offset_at_runtime() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.last_flush_offset(), None);
+        let first = engine.flush_all().unwrap();
+        assert_eq!(engine.last_flush_offset(), Some(first.wal_offset));
+        let second = engine.flush_all().unwrap();
+        assert!(second.wal_offset > first.wal_offset);
+        assert_eq!(engine.last_flush_offset(), Some(second.wal_offset));
     }
 
     #[test]
@@ -4252,6 +4446,7 @@ mod tests {
                 WalEntry::DeleteInstance {
                     instance_id: "i-repl-del".to_string(),
                     idempotency_key: None,
+                    deleted_at: None,
                 },
             )
             .unwrap();
@@ -4408,6 +4603,7 @@ mod tests {
                 WalEntry::DeleteInstance {
                     instance_id: "i-full".to_string(),
                     idempotency_key: None,
+                    deleted_at: None,
                 },
             )
             .unwrap();
@@ -5409,5 +5605,321 @@ mod tests {
         }
         let engine = StateMachineEngine::new(wal_config).unwrap();
         assert!(engine.get_machine("future_m", 1).is_err());
+    }
+
+    // =========================================================================
+    // Tombstone purge tests
+    // =========================================================================
+
+    fn tombstone_engine(recreate: bool) -> (TempDir, StateMachineEngine) {
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig::new(dir.path())
+            .with_segment_size(4096)
+            .with_fsync_policy(FsyncPolicy::EveryWrite);
+        let engine = StateMachineEngine::new(config)
+            .unwrap()
+            .with_allow_instance_recreate(recreate);
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        (dir, engine)
+    }
+
+    /// Like `tombstone_engine(true)` without per-write fsyncs or tiny
+    /// segments, for tests that write thousands of entries.
+    fn bulk_tombstone_engine() -> (TempDir, StateMachineEngine) {
+        let dir = TempDir::new().unwrap();
+        let config = WalConfig::new(dir.path()).with_fsync_policy(FsyncPolicy::Never);
+        let engine = StateMachineEngine::new(config).unwrap();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        (dir, engine)
+    }
+
+    fn deleted_at_of(engine: &StateMachineEngine, id: &str) -> i64 {
+        engine
+            .instances_for_snapshot()
+            .into_iter()
+            .find(|(i, _)| i.id == id)
+            .and_then(|(i, _)| i.deleted_at)
+            .expect("tombstone with deleted_at")
+    }
+
+    #[test]
+    fn purge_removes_tombstone_after_cutoff_only() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let t = deleted_at_of(&engine, "a");
+
+        assert_eq!(engine.purge_tombstones(t - 1), 0);
+        assert!(engine.contains_instance("a"));
+        assert_eq!(engine.tombstone_count(), 1);
+        assert_eq!(engine.purge_tombstones(t), 1);
+        assert!(!engine.contains_instance("a"));
+        assert_eq!(engine.tombstone_count(), 0);
+    }
+
+    #[test]
+    fn purge_keeps_live_instances() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("b", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 0);
+        assert!(engine.get_instance("b").is_ok());
+    }
+
+    #[test]
+    fn purge_clears_idempotency_cache() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        let first = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        assert!(first.applied);
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        assert!(engine.idempotency_records("a").is_empty());
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        let again = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        assert!(again.applied);
+    }
+
+    #[test]
+    fn purge_skips_recreated_instance() {
+        // The re-create happens before the purge scan, so this only covers the
+        // recheck of a live instance. Safety in the scan->recheck window comes
+        // from the exclusive write_gate (every writer holds it shared), not
+        // from this test: do not weaken the gate on the strength of it.
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 0);
+        assert!(engine.get_instance("a").is_ok());
+    }
+
+    /// The delete time is written to the WAL, so replaying the delete after a
+    /// restart (no snapshot) keeps it instead of restarting the retention
+    /// clock.
+    #[test]
+    fn replayed_delete_keeps_original_delete_time() {
+        let (dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let t = deleted_at_of(&engine, "a");
+        drop(engine);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let engine = reopen_with(&dir, RecoveryState::default()).with_allow_instance_recreate(true);
+        assert_eq!(deleted_at_of(&engine, "a"), t);
+    }
+
+    /// A replica applying a replicated delete takes the primary's delete
+    /// time; an entry from an older primary (no time) falls back to now.
+    #[test]
+    fn replicated_delete_uses_the_entry_delete_time() {
+        let (_dir, engine) = tombstone_engine(true);
+        for id in ["a", "b"] {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        engine
+            .apply_replicated_entry(
+                0,
+                WalEntry::DeleteInstance {
+                    instance_id: "a".to_string(),
+                    idempotency_key: None,
+                    deleted_at: Some(1_234),
+                },
+            )
+            .unwrap();
+        assert_eq!(deleted_at_of(&engine, "a"), 1_234);
+
+        let before = crate::instance::now_ms();
+        engine
+            .apply_replicated_entry(
+                0,
+                WalEntry::DeleteInstance {
+                    instance_id: "b".to_string(),
+                    idempotency_key: None,
+                    deleted_at: None,
+                },
+            )
+            .unwrap();
+        assert!(deleted_at_of(&engine, "b") >= before);
+    }
+
+    #[test]
+    fn instance_counts_splits_live_and_tombstones() {
+        let (_dir, engine) = tombstone_engine(true);
+        for id in ["a", "b", "c"] {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        engine.delete_instance("b", None).unwrap();
+        assert_eq!(engine.instance_counts(), (2, 1));
+    }
+
+    /// More tombstones than one write-gate batch are all purged.
+    #[test]
+    fn purge_spans_several_batches() {
+        let (_dir, engine) = bulk_tombstone_engine();
+        let n = PURGE_BATCH * 2 + 7;
+        for i in 0..n {
+            let id = format!("t-{i}");
+            engine
+                .create_instance(&id, "order", 1, json!({}), None)
+                .unwrap();
+            engine.delete_instance(&id, None).unwrap();
+        }
+        engine
+            .create_instance("live", "order", 1, json!({}), None)
+            .unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), n);
+        assert_eq!(engine.tombstone_count(), 0);
+        assert!(engine.get_instance("live").is_ok());
+    }
+
+    /// Ids re-created between the candidate scan and the purge (the window
+    /// a sweep leaves while it deletes snapshots) are re-checked and kept,
+    /// including when a creator runs concurrently with the purge itself.
+    #[test]
+    fn purge_with_stale_candidates_keeps_recreated_instances() {
+        let (_dir, engine) = bulk_tombstone_engine();
+        let n = PURGE_BATCH + 300;
+        let ids: Vec<String> = (0..n).map(|i| format!("r-{i}")).collect();
+        for id in &ids {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+            engine.delete_instance(id, None).unwrap();
+        }
+        let expired = engine.expired_tombstones(i64::MAX);
+        assert_eq!(expired.len(), n);
+
+        // Every 4th id is re-created before the purge, every 4th + 2 while
+        // it runs; the rest stay tombstones.
+        for id in ids.iter().step_by(4) {
+            engine
+                .create_instance(id, "order", 1, json!({}), None)
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| engine.purge_tombstone_ids(&expired, i64::MAX));
+            scope.spawn(|| {
+                for id in ids.iter().skip(2).step_by(4) {
+                    engine
+                        .create_instance(id, "order", 1, json!({}), None)
+                        .unwrap();
+                }
+            });
+        });
+
+        for (i, id) in ids.iter().enumerate() {
+            match i % 4 {
+                0 | 2 => {
+                    let inst = engine.get_instance(id).expect("re-created instance lost");
+                    assert!(!inst.is_deleted());
+                }
+                _ => assert!(!engine.contains_instance(id)),
+            }
+        }
+    }
+
+    #[test]
+    fn recreate_blocked_in_window_allowed_after_purge() {
+        let (_dir, engine) = tombstone_engine(false);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        let err = engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InstanceExists { .. }));
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        assert!(engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .is_ok());
+    }
+
+    #[test]
+    fn delete_after_purge_is_not_found() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        let err = engine.delete_instance("a", None).unwrap_err();
+        assert!(matches!(err, CoreError::InstanceNotFound { .. }));
+    }
+
+    #[test]
+    fn apply_with_cached_key_after_purge_is_not_found() {
+        let (_dir, engine) = tombstone_engine(true);
+        engine
+            .create_instance("a", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+        let err = engine
+            .apply_event("a", "PAY", json!({}), None, None, None, Some("k"))
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InstanceNotFound { .. }));
+    }
+
+    #[test]
+    fn create_retry_with_same_key_after_purge_creates_new_instance() {
+        let (_dir, engine) = tombstone_engine(false);
+        let (old, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        engine
+            .apply_event("a", "PAY", json!({}), None, None, None, None)
+            .unwrap();
+        engine.delete_instance("a", None).unwrap();
+        assert_eq!(engine.purge_tombstones(i64::MAX), 1);
+
+        // The purge dropped the old create record, so the key is free again.
+        let (created, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        assert!(created.last_wal_offset > old.last_wal_offset);
+        assert_eq!(created.state, "created");
+        assert!(!created.is_deleted());
+        let live = engine.get_instance("a").unwrap();
+        assert_eq!(live.state, "created");
+        assert_eq!(live.ctx, json!({"n": 1}));
+
+        // A second retry replays the new create instead of failing.
+        let (replayed, _) = engine
+            .create_instance("a", "order", 1, json!({"n": 1}), Some("k"))
+            .unwrap();
+        assert_eq!(replayed.last_wal_offset, created.last_wal_offset);
+        assert_eq!(replayed.state, "created");
+        assert_eq!(engine.instance_count(), 1);
     }
 }

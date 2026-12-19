@@ -57,6 +57,10 @@ pub struct Metrics {
     pub wal_size_bytes: Gauge,
     /// Whether the WAL is writable (1 = writable, 0 = detached/fail-closed).
     pub wal_writable: Gauge,
+    /// Whether replication has halted for good (1 = halted, 0 = running).
+    pub replication_halted: Gauge,
+    /// Why replication halted, if it did; reported by `/health`.
+    replication_error: Arc<parking_lot::Mutex<Option<String>>>,
     /// Optional WAL handle used by `/health`, `/healthz`, and `/metrics` to
     /// reflect live WAL detachment even before a write fails.
     wal: Arc<std::sync::OnceLock<Arc<rstmdb_wal::Wal>>>,
@@ -89,6 +93,13 @@ pub struct Metrics {
     pub replication_replica_lag_entries: GaugeVec,
     /// Per-replica last-acked sequence (primary only), labeled by replica_id.
     pub replication_replica_last_acked_sequence: GaugeVec,
+    /// Lowest WAL offset a connected replica still needs, as last read by a
+    /// compaction pass (primary only); 0 when no replica was connected.
+    pub replication_compaction_floor_offset: Gauge,
+    /// Total tombstones purged by the retention sweep.
+    pub tombstones_purged_total: Counter,
+    /// Soft-deleted instances (tombstones) currently held in memory.
+    pub tombstones: Gauge,
 }
 
 impl Metrics {
@@ -199,6 +210,12 @@ impl Metrics {
         wal_writable.set(1.0);
         registry.register(Box::new(wal_writable.clone()))?;
 
+        let replication_halted = Gauge::with_opts(Opts::new(
+            "rstmdb_replication_halted",
+            "Whether replication has halted and needs operator action (1 = halted, 0 = running)",
+        ))?;
+        registry.register(Box::new(replication_halted.clone()))?;
+
         let wal_bytes_written_total = Counter::with_opts(Opts::new(
             "rstmdb_wal_bytes_written_total",
             "Total bytes written to WAL",
@@ -284,6 +301,25 @@ impl Metrics {
         )?;
         registry.register(Box::new(replication_replica_last_acked_sequence.clone()))?;
 
+        let replication_compaction_floor_offset = Gauge::with_opts(Opts::new(
+            "rstmdb_replication_compaction_floor_offset",
+            "Lowest WAL offset a connected replica still needs, as read by the last \
+             compaction pass (0 when no replica is connected)",
+        ))?;
+        registry.register(Box::new(replication_compaction_floor_offset.clone()))?;
+
+        let tombstones_purged_total = Counter::with_opts(Opts::new(
+            "rstmdb_tombstones_purged_total",
+            "Total tombstones (soft-deleted instances) purged after the retention window",
+        ))?;
+        registry.register(Box::new(tombstones_purged_total.clone()))?;
+
+        let tombstones = Gauge::with_opts(Opts::new(
+            "rstmdb_tombstones",
+            "Soft-deleted instances (tombstones) currently held in memory",
+        ))?;
+        registry.register(Box::new(tombstones.clone()))?;
+
         Ok(Self {
             registry,
             connections_total,
@@ -299,6 +335,8 @@ impl Metrics {
             wal_segments,
             wal_size_bytes,
             wal_writable,
+            replication_halted,
+            replication_error: Arc::new(parking_lot::Mutex::new(None)),
             wal: Arc::new(std::sync::OnceLock::new()),
             wal_bytes_written_total,
             wal_bytes_read_total,
@@ -314,6 +352,9 @@ impl Metrics {
             replication_slow_replica_disconnects_total,
             replication_replica_lag_entries,
             replication_replica_last_acked_sequence,
+            replication_compaction_floor_offset,
+            tombstones_purged_total,
+            tombstones,
         })
     }
 
@@ -321,6 +362,23 @@ impl Metrics {
     /// WAL writability directly.
     pub fn set_wal(&self, wal: Arc<rstmdb_wal::Wal>) {
         let _ = self.wal.set(wal);
+    }
+
+    /// Records (or clears) the reason replication halted, driving the
+    /// `rstmdb_replication_halted` gauge and the health endpoints.
+    pub fn set_replication_error(&self, reason: Option<String>) {
+        self.replication_halted
+            .set(if reason.is_some() { 1.0 } else { 0.0 });
+        *self.replication_error.lock() = reason;
+    }
+
+    /// Overall health: the WAL check takes precedence over a replication halt.
+    pub fn check_health(&self) -> Result<(), String> {
+        self.check_wal_health()?;
+        match self.replication_error.lock().as_ref() {
+            Some(reason) => Err(format!("replication halted: {}", reason)),
+            None => Ok(()),
+        }
     }
 
     /// Checks whether the WAL is writable, updating `rstmdb_wal_writable`.
@@ -402,8 +460,9 @@ impl Metrics {
 /// `apply_replicated_entry` — which doesn't update gauges — so a periodic
 /// refresher is needed to keep replica-side metrics accurate.
 pub fn refresh_engine_gauges(engine: &rstmdb_core::StateMachineEngine, metrics: &Metrics) {
-    let instances = engine.get_all_instances();
-    metrics.instances_total.set(instances.len() as f64);
+    let (live, tombstones) = engine.instance_counts();
+    metrics.instances_total.set(live as f64);
+    metrics.tombstones.set(tombstones as f64);
 
     let machines = engine.list_machines();
     let machine_count: usize = machines.values().map(|v| v.len()).sum();
@@ -514,7 +573,7 @@ async fn handle_request(
                 .body(Full::new(Bytes::from(body)))
                 .unwrap()
         }
-        "/health" | "/healthz" => match metrics.check_wal_health() {
+        "/health" | "/healthz" => match metrics.check_health() {
             Ok(()) => Response::builder()
                 .status(StatusCode::OK)
                 .body(Full::new(Bytes::from("OK")))
@@ -579,6 +638,33 @@ mod tests {
     }
 
     #[test]
+    fn health_reports_replication_halted() {
+        let metrics = Metrics::new().unwrap();
+        assert!(metrics.check_health().is_ok());
+        metrics.set_replication_error(Some("OFFSET_TOO_OLD".to_string()));
+        let err = metrics.check_health().unwrap_err();
+        assert_eq!(err, "replication halted: OFFSET_TOO_OLD");
+        metrics.set_replication_error(None);
+        assert!(metrics.check_health().is_ok());
+    }
+
+    #[test]
+    fn replication_halted_gauge_toggles() {
+        let metrics = Metrics::new().unwrap();
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 0"));
+        metrics.set_replication_error(Some("x".to_string()));
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 1"));
+        metrics.set_replication_error(None);
+        assert!(String::from_utf8(metrics.encode())
+            .unwrap()
+            .contains("rstmdb_replication_halted 0"));
+    }
+
+    #[test]
     fn test_metrics_default() {
         let metrics = Metrics::default();
         assert!(!metrics.encode().is_empty());
@@ -593,6 +679,7 @@ mod tests {
         metrics.instances_total.set(100.0);
         metrics.machines_total.set(10.0);
         metrics.wal_entries.set(50000.0);
+        metrics.tombstones.set(7.0);
         metrics
             .subscriptions_active
             .with_label_values(&["instance"])
@@ -611,12 +698,15 @@ mod tests {
             .events_forwarded_total
             .with_label_values(&["all"])
             .inc();
+        metrics.tombstones_purged_total.inc_by(3.0);
 
         let encoded = String::from_utf8(metrics.encode()).unwrap();
         assert!(encoded.contains("rstmdb_instances_total 100"));
         assert!(encoded.contains("rstmdb_machines_total 10"));
         assert!(encoded.contains("rstmdb_wal_entries 50000"));
         assert!(encoded.contains("rstmdb_wal_writable 1"));
+        assert!(encoded.contains("rstmdb_tombstones 7"));
+        assert!(encoded.contains("rstmdb_tombstones_purged_total 3"));
     }
 
     #[tokio::test]

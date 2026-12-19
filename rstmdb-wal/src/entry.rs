@@ -279,6 +279,11 @@ pub enum WalEntry {
         instance_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
+        /// Wall-clock delete time (unix ms), so replay and replicas keep the
+        /// tombstone retention clock. Absent in entries written before it
+        /// existed; replay then uses the replay time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted_at: Option<i64>,
     },
     Snapshot {
         instance_id: String,
@@ -498,6 +503,7 @@ mod tests {
         let delete = WalEntry::DeleteInstance {
             instance_id: "i-1".to_string(),
             idempotency_key: None,
+            deleted_at: None,
         };
         assert_eq!(delete.entry_type(), WalEntryType::DeleteInstance);
         assert!(delete.idempotency_key().is_none());

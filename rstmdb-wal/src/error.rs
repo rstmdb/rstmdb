@@ -27,6 +27,9 @@ pub enum WalError {
     #[error("WAL offset {requested} is before earliest available {earliest}")]
     OffsetTooOld { requested: u64, earliest: u64 },
 
+    #[error("WAL sequence {requested} is before earliest available {earliest}")]
+    SequenceTooOld { requested: u64, earliest: u64 },
+
     #[error("WAL is closed")]
     Closed,
 

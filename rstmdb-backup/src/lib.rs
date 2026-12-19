@@ -145,6 +145,28 @@ fn sha256_file(path: &Path) -> Result<(u64, String), BackupError> {
     Ok((size, hex::encode(hasher.finalize())))
 }
 
+/// A replica's replication cursor. It names offsets in that replica's own WAL
+/// and must never be restored onto another node, so it is not backed up.
+/// (Same name as `rstmdb_server::replication::ReplicationCursor`.)
+const REPLICATION_CURSOR_FILE: &str = "replication_cursor.json";
+
+/// Files a backup leaves out: the replica cursor and in-flight temp files
+/// (`*.tmp`, and the `.<name>.tmp-<id>` files of atomic snapshot writes).
+/// Both are rewritten without the compaction gate, so they can change or
+/// vanish between hashing and archiving.
+fn is_excluded(sub: &str, name: &str) -> bool {
+    (sub == "wal" && name == REPLICATION_CURSOR_FILE)
+        || name.ends_with(".tmp")
+        || (name.starts_with('.') && name.contains(".tmp-"))
+}
+
+/// A WAL segment file name: 16 hex digits + `.wal` (the format of
+/// `rstmdb_wal::segment::segment_filename`).
+fn is_segment_file(name: &str) -> bool {
+    name.strip_suffix(".wal")
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Collect `wal/*` and `snapshots/*` files under `data_dir`, sorted, with sizes
 /// and checksums.
 fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupError> {
@@ -163,6 +185,7 @@ fn collect_files(data_dir: &Path) -> Result<Vec<(PathBuf, FileEntry)>, BackupErr
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_file())
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| !is_excluded(sub, name))
             .collect();
         names.sort();
         for name in names {
@@ -200,13 +223,17 @@ pub fn write_backup<W: Write>(
 ) -> Result<Manifest, BackupError> {
     let files = collect_files(data_dir)?;
 
+    // Count only WAL segments and snapshot files, not the metadata files
+    // (snapshot index, machines, WAL markers) stored next to them.
     let segment_count = files
         .iter()
-        .filter(|(_, f)| f.path.starts_with("wal/"))
+        .filter_map(|(_, f)| f.path.strip_prefix("wal/"))
+        .filter(|name| is_segment_file(name))
         .count();
     let snapshot_count = files
         .iter()
-        .filter(|(_, f)| f.path.starts_with("snapshots/"))
+        .filter_map(|(_, f)| f.path.strip_prefix("snapshots/"))
+        .filter(|name| name.ends_with(".snap"))
         .count();
 
     // Manifest-level digest over each file's checksum.
@@ -460,6 +487,35 @@ mod tests {
             fs::read(dst.path().join("snapshots/i-1.snap")).unwrap(),
             b"snapshot-1"
         );
+    }
+
+    /// Node-local and in-flight files are not part of a backup, and only
+    /// real segment and snapshot files are counted.
+    #[test]
+    fn skips_cursor_and_temp_files() {
+        let src = make_data_dir();
+        let p = src.path();
+        fs::write(p.join("wal/replication_cursor.json"), b"{}").unwrap();
+        fs::write(p.join("wal/replication_cursor.json.tmp"), b"{}").unwrap();
+        fs::write(p.join("wal/other.json"), b"{}").unwrap();
+        fs::write(p.join("snapshots/index.json"), b"{}").unwrap();
+        fs::write(p.join("snapshots/.index.json.tmp-123"), b"{}").unwrap();
+
+        let mut buf = Vec::new();
+        let m = write_backup(p, ManifestMeta::default(), Compression::None, &mut buf).unwrap();
+        let paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "snapshots/i-1.snap",
+                "snapshots/i-2.snap",
+                "snapshots/index.json",
+                "wal/0000000000000001.wal",
+                "wal/other.json",
+            ]
+        );
+        assert_eq!(m.segment_count, 1);
+        assert_eq!(m.snapshot_count, 2);
     }
 
     #[test]

@@ -245,14 +245,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_store = Arc::new(SnapshotStore::open(&snapshot_dir)?);
 
     // Recover: persisted machines + instance snapshots, then the remaining WAL.
-    // Replicas keep full-WAL replay: their in-memory offsets come from the
-    // primary while local WAL offsets differ, so snapshot coverage by offset
-    // is not meaningful there.
-    let recovery = if config.replication.is_replica() {
-        rstmdb_core::RecoveryState::default()
-    } else {
-        snapshot_store.load_recovery_state()?
-    };
+    // This also runs on replicas. A replica never writes snapshots itself, so
+    // any it has came with its WAL: from a primary backup restored into its
+    // data dir (the documented way to rebuild one after compaction), or from
+    // its own past as a primary. Either way snapshot offsets and local WAL
+    // offsets come from the same WAL, and entries the replica appends later
+    // land past every snapshot. Skipping them would recover only the WAL tail
+    // of a restored backup and leave the replica silently diverged.
+    let recovery = snapshot_store.load_recovery_state()?;
 
     // Create state machine engine
     let engine = Arc::new(
@@ -269,16 +269,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // A FLUSH_ALL marker newer than the snapshot store (crash before the
     // store was cleared): recovery already ignored the stale files, now
     // delete them so compaction never sees them.
-    if !config.replication.is_replica() {
-        if let Some(flush_offset) = engine.last_flush_offset() {
-            let discarded = snapshot_store.discard_before(flush_offset)?;
-            if discarded > 0 {
-                tracing::info!(
-                    "Discarded {} snapshots older than FLUSH_ALL at offset {}",
-                    discarded,
-                    flush_offset
-                );
-            }
+    if let Some(flush_offset) = engine.last_flush_offset() {
+        let discarded = snapshot_store.discard_before(flush_offset)?;
+        if discarded > 0 {
+            tracing::info!(
+                "Discarded {} snapshots older than FLUSH_ALL at offset {}",
+                discarded,
+                flush_offset
+            );
         }
     }
 
@@ -342,6 +340,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let server = Arc::new(server);
 
     // Create and start compaction manager
+    let sweeper_store = snapshot_store.clone();
     let compaction_manager = Arc::new(CompactionManager::new(
         engine.clone(),
         snapshot_store,
@@ -353,6 +352,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // it while mutating them.
     let compaction_gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
     compaction_manager.set_compaction_gate(compaction_gate.clone());
+
+    // Primary: never compact WAL segments a connected replica still needs.
+    if let Some(ref mgr) = _replication_manager {
+        compaction_manager.set_replica_floor(mgr.compaction_floor_source());
+    }
 
     // Clear any staging dir orphaned by a previous crash.
     rstmdb_server::BackupRegistry::clean_staging_dir(&config.storage.data_dir);
@@ -398,19 +402,51 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Tombstone retention sweep runs on every node. Replicas only purge
+    // memory: snapshot files are the primary's, as with compaction.
+    let retention_secs = config.storage.effective_tombstone_retention_secs();
+    let mut sweeper = rstmdb_server::TombstoneSweeper::new(engine.clone(), retention_secs);
+    if !config.replication.is_replica() {
+        sweeper = sweeper.with_snapshot_store(sweeper_store, compaction_gate.clone());
+    }
+    if let Some(ref m) = metrics {
+        sweeper = sweeper.with_metrics(m.clone());
+    }
+    let sweeper_handle = if retention_secs > 0 {
+        tracing::info!("  Tombstone retention: {}s", retention_secs);
+        if !config.storage.allow_instance_recreate {
+            tracing::warn!(
+                "storage.tombstone_retention_secs={} with allow_instance_recreate=false: \
+                 deleted instance IDs can be re-created once their tombstone is purged",
+                retention_secs
+            );
+        }
+        let sweeper = Arc::new(sweeper);
+        let shutdown_rx = server.subscribe_shutdown();
+        Some(tokio::spawn(sweeper.run(shutdown_rx)))
+    } else if config.storage.tombstone_retention_secs.is_none() {
+        tracing::info!("  Tombstone retention: forever (allow_instance_recreate=false)");
+        None
+    } else {
+        tracing::info!("  Tombstone retention: forever");
+        None
+    };
+
     // Spawn replica client if in replica mode
     let replica_handle = if config.replication.is_replica() {
         let upstream = config.replication.upstream.clone().unwrap();
         let auth_token = config.replication.auth_token.clone();
-        let replica_client = Arc::new(
-            ReplicaClient::new(
-                config.replication.clone(),
-                engine.clone(),
-                upstream,
-                auth_token,
-            )
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
-        );
+        let mut replica_client = ReplicaClient::new(
+            config.replication.clone(),
+            engine.clone(),
+            upstream,
+            auth_token,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        if let Some(ref m) = metrics {
+            replica_client = replica_client.with_metrics(m.clone());
+        }
+        let replica_client = Arc::new(replica_client);
         // Give the server's handler a handle so `REPLICATION_STATUS` requests
         // can read this replica's lag.
         server.set_replica_client(replica_client.clone());
@@ -486,6 +522,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for replica client to stop
     if let Some(handle) = replica_handle {
+        let _ = handle.await;
+    }
+
+    // Wait for tombstone sweeper to stop
+    if let Some(handle) = sweeper_handle {
         let _ = handle.await;
     }
 

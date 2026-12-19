@@ -5,6 +5,15 @@
 use rstmdb_wal::WalEntry;
 use serde::{Deserialize, Serialize};
 
+/// `code` value on a `ReplicateSyncResponse` meaning the replica's requested
+/// start offset is older than the primary's retained history.
+pub const SYNC_CODE_OFFSET_TOO_OLD: &str = "OFFSET_TOO_OLD";
+
+/// `code` value on a `ReplicateSyncResponse` meaning the replica's resume
+/// offset lies past the primary's WAL head: its cursor was recorded against a
+/// different primary (e.g. before a failover) and cannot be trusted here.
+pub const SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY: &str = "CURSOR_AHEAD_OF_PRIMARY";
+
 /// Replication protocol messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -28,6 +37,10 @@ pub enum ReplicationMessage {
         primary_sequence: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Machine-readable reason for a rejection (e.g. [`SYNC_CODE_OFFSET_TOO_OLD`]).
+        /// Optional and additive: old replicas ignore it, old primaries omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
 
     /// Primary → Replica: a WAL entry to apply.
@@ -53,6 +66,13 @@ pub enum ReplicationMessage {
         /// sequence); such acks can't advance the offset barrier.
         #[serde(default)]
         applied_offset: u64,
+        /// Primary WAL offset of the replica's persisted cursor: where it
+        /// resumes after a crash, which can be behind `applied_offset`. The
+        /// primary keeps WAL history from here for the replica. `None` from
+        /// replicas that do not report it (their floor follows
+        /// `applied_offset`); `Some(0)` when nothing is persisted yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persisted_offset: Option<u64>,
     },
 
     /// Primary → Replica: periodic heartbeat with current sequence for lag calculation.
@@ -175,6 +195,7 @@ mod tests {
         let msg = ReplicationMessage::ReplicateAck {
             sequence: 99,
             applied_offset: 1099511628123,
+            persisted_offset: Some(1099511628000),
         };
         let bytes = msg.to_bytes().unwrap();
         let parsed = ReplicationMessage::from_bytes(&bytes).unwrap();
@@ -182,9 +203,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 99);
                 assert_eq!(applied_offset, 1099511628123);
+                assert_eq!(persisted_offset, Some(1099511628000));
             }
             _ => panic!("unexpected message type"),
         }
@@ -199,9 +222,11 @@ mod tests {
             ReplicationMessage::ReplicateAck {
                 sequence,
                 applied_offset,
+                persisted_offset,
             } => {
                 assert_eq!(sequence, 7);
                 assert_eq!(applied_offset, 0);
+                assert_eq!(persisted_offset, None);
             }
             _ => panic!("unexpected message type"),
         }
@@ -228,5 +253,59 @@ mod tests {
             }
             _ => panic!("unexpected message type"),
         }
+    }
+
+    #[test]
+    fn sync_response_code_is_optional_and_ignorable() {
+        // Old primaries omit `code`: it must decode as None.
+        let json =
+            r#"{"type":"replicate_sync_response","ok":false,"primary_sequence":0,"error":"x"}"#;
+        match ReplicationMessage::from_bytes(json.as_bytes()).unwrap() {
+            ReplicationMessage::ReplicateSyncResponse { code, .. } => assert_eq!(code, None),
+            _ => panic!("unexpected message type"),
+        }
+
+        // A coded response round-trips and carries the code on the wire.
+        let msg = ReplicationMessage::ReplicateSyncResponse {
+            ok: false,
+            primary_sequence: 0,
+            error: Some("offset too old".to_string()),
+            code: Some(SYNC_CODE_OFFSET_TOO_OLD.into()),
+        };
+        let bytes = msg.to_bytes().unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(r#""code":"OFFSET_TOO_OLD""#), "{text}");
+        match ReplicationMessage::from_bytes(&bytes).unwrap() {
+            ReplicationMessage::ReplicateSyncResponse { code, .. } => {
+                assert_eq!(code.as_deref(), Some("OFFSET_TOO_OLD"));
+            }
+            _ => panic!("unexpected message type"),
+        }
+
+        // Older decoders ignore unknown fields, so a `code`-bearing or future
+        // response still decodes for fields they know about.
+        let json =
+            r#"{"type":"replicate_sync_response","ok":true,"primary_sequence":3,"future":1}"#;
+        match ReplicationMessage::from_bytes(json.as_bytes()).unwrap() {
+            ReplicationMessage::ReplicateSyncResponse {
+                ok,
+                primary_sequence,
+                ..
+            } => {
+                assert!(ok);
+                assert_eq!(primary_sequence, 3);
+            }
+            _ => panic!("unexpected message type"),
+        }
+
+        // `code: None` must not appear on the wire.
+        let msg = ReplicationMessage::ReplicateSyncResponse {
+            ok: true,
+            primary_sequence: 1,
+            error: None,
+            code: None,
+        };
+        let text = String::from_utf8(msg.to_bytes().unwrap()).unwrap();
+        assert!(!text.contains("\"code\""), "{text}");
     }
 }
