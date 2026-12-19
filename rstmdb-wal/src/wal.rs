@@ -695,27 +695,35 @@ impl Wal {
         // older record would let a cursor there skip deleted entries, while a
         // cleared marker only causes a spurious OFFSET_TOO_OLD at the boundary.
         let marker: Result<Option<u64>, ()> = {
-            let segments = self.segments.read();
+            // Clone the handles and release the map lock before reading: a
+            // segment can be up to its full size, and holding `segments`
+            // meanwhile would block rotation (and so appends).
+            let candidates: Vec<(SegmentId, Arc<Mutex<Segment>>)> = {
+                let segments = self.segments.read();
+                segments_to_delete
+                    .iter()
+                    .rev()
+                    .filter_map(|id| segments.get(id).map(|seg| (*id, seg.clone())))
+                    .collect()
+            };
             let mut found = Ok(None);
-            for seg_id in segments_to_delete.iter().rev() {
-                if let Some(seg) = segments.get(seg_id) {
-                    let records = seg.lock().read_all();
-                    match records {
-                        Ok(records) => {
-                            if let Some((off, _)) = records.last() {
-                                found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
-                                seg_id,
-                                e
-                            );
-                            found = Err(());
+            for (seg_id, seg) in &candidates {
+                let records = seg.lock().read_all();
+                match records {
+                    Ok(records) => {
+                        if let Some((off, _)) = records.last() {
+                            found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
                             break;
                         }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
+                            seg_id,
+                            e
+                        );
+                        found = Err(());
+                        break;
                     }
                 }
             }
