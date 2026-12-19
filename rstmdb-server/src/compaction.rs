@@ -92,6 +92,13 @@ fn snapshot_and_compact_with(
     // CREATE_INSTANCE the instance scan already passed) are in no snapshot, so
     // they must survive even if every snapshot taken below is later.
     let head = engine.quiesced_wal_head();
+    // A snapshot must not be durable ahead of the WAL entries it covers:
+    // after a power loss the WAL would restart below its offset, and new
+    // entries landing there would later be skipped as covered. Sync once
+    // now; an instance written after this is synced again before its
+    // snapshot (below).
+    engine.wal().sync()?;
+    let mut synced_below = head.unwrap_or(0);
 
     store.save_machines(&engine.machine_records()?, head.unwrap_or(0))?;
     after_machines();
@@ -110,6 +117,10 @@ fn snapshot_and_compact_with(
             }
             (Some(meta), SnapshotMode::MissingOnly) => meta.wal_offset,
             _ => {
+                if instance.last_wal_offset >= synced_below {
+                    engine.wal().sync()?;
+                    synced_below = engine.wal().latest_offset().map_or(0, |o| o.as_u64());
+                }
                 let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
                 let snapshot = InstanceSnapshot::from_instance(&instance, snapshot_id)
                     .with_idempotency(idempotency);
@@ -717,6 +728,84 @@ mod tests {
             })
             .collect();
         (instances, engine.machine_records().unwrap())
+    }
+
+    /// A snapshot must never be durable ahead of the WAL entries it covers:
+    /// after a power loss the WAL would restart below the snapshot's offset,
+    /// and later entries at those offsets would be skipped as covered.
+    #[test]
+    fn snapshots_are_written_only_after_the_wal_is_synced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(
+            WalConfig::new(tmp.path().join("wal")).with_fsync_policy(FsyncPolicy::Never),
+        )
+        .unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
+        engine
+            .create_instance("x", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        let before = engine.wal().stats().fsyncs;
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert_eq!(pass.snapshots_created, 1);
+        assert!(
+            engine.wal().stats().fsyncs > before,
+            "snapshot persisted while the WAL entries it covers were unsynced"
+        );
+    }
+
+    /// Passes that fail on the index write must not leave the in-memory
+    /// snapshot index ahead of disk: a later pass would trust it, snapshot
+    /// nothing, and compact away the WAL that the on-disk index still needs.
+    #[test]
+    fn failed_index_save_does_not_let_compaction_lose_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
+        engine
+            .create_instance("x", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        engine
+            .create_instance("busy", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+
+        // x changes once, then another instance rolls many segments.
+        engine
+            .apply_event(
+                "x",
+                "GO",
+                serde_json::json!({"paid": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        touch(&engine, "busy", 600, "t");
+
+        // index.json cannot be replaced; the bytes on disk stay the old index.
+        let index = tmp.path().join("snapshots/index.json");
+        let on_disk_index = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        std::fs::write(index.join("blocker"), b"x").unwrap();
+        for _ in 0..5 {
+            assert!(
+                snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).is_err(),
+                "a pass must keep failing while the index cannot be written"
+            );
+        }
+        std::fs::remove_dir_all(&index).unwrap();
+        std::fs::write(&index, &on_disk_index).unwrap();
+
+        let before = engine.get_instance("x").unwrap();
+        drop(store);
+        drop(engine);
+        let after = reopen(tmp.path()).get_instance("x").unwrap();
+        assert_eq!(before.state, after.state);
+        assert_eq!(before.ctx, after.ctx);
     }
 
     /// Drops `engine`, restarts from the same WAL dir + snapshot store, and

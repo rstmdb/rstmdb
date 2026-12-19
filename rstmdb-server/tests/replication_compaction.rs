@@ -236,7 +236,19 @@ async fn floor_released_on_every_disconnect_path() {
 /// floor — well before the write timeout (10 s) would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evicted_stuck_replica_releases_floor() {
-    let primary = spawn_primary_opts(no_retention()).await;
+    evicted_stuck_replica_releases_floor_with(no_retention()).await;
+}
+
+/// The disconnect grace window is for connections that end on their own.
+/// A replica the primary drops as slow releases its position at once, or a
+/// stuck replica that keeps reconnecting would pin the floor forever.
+#[tokio::test]
+async fn evicted_stuck_replica_releases_floor_despite_retention() {
+    evicted_stuck_replica_releases_floor_with(PrimaryOpts::default()).await;
+}
+
+async fn evicted_stuck_replica_releases_floor_with(opts: PrimaryOpts) {
+    let primary = spawn_primary_opts(opts).await;
     primary
         .engine
         .put_machine("order", 1, &order_machine_def())
@@ -299,7 +311,17 @@ async fn evicted_stuck_replica_releases_floor() {
 /// must end it and release the floor.
 #[tokio::test]
 async fn stalled_catchup_releases_floor() {
-    let primary = spawn_primary_opts(no_retention()).await;
+    stalled_catchup_releases_floor_with(no_retention()).await;
+}
+
+/// A catch-up write that times out releases the floor despite retention.
+#[tokio::test]
+async fn stalled_catchup_releases_floor_despite_retention() {
+    stalled_catchup_releases_floor_with(PrimaryOpts::default()).await;
+}
+
+async fn stalled_catchup_releases_floor_with(opts: PrimaryOpts) {
+    let primary = spawn_primary_opts(opts).await;
     write_large_history(&primary);
 
     let _conn = stalled_replica(primary.addr).await;
@@ -699,5 +721,89 @@ async fn disconnected_replica_beyond_compaction_halts() {
         "nothing may be applied"
     );
     replica.stop().await;
+    cluster.shutdown();
+}
+
+/// After a crash a replica resumes from its persisted cursor, which can be
+/// up to 1000 entries or 1 s behind what it ACKed. The floor, and the
+/// position retained after a disconnect, must cover the persisted cursor,
+/// or compaction inside the retention window deletes the segment the
+/// restarted replica asks for and it halts on `OFFSET_TOO_OLD`.
+#[tokio::test]
+async fn crashed_replica_resumes_from_persisted_cursor_after_compaction() {
+    // A short window, so the first connection's retained entry is gone by
+    // the time the second one crashes; the crash and the compaction both
+    // happen well within it.
+    let primary = spawn_primary_opts(PrimaryOpts {
+        segment_size: 4096,
+        disconnect_retention_secs: 3,
+        ..Default::default()
+    })
+    .await;
+    let addr = primary.addr;
+    primary
+        .engine
+        .put_machine("order", 1, &order_machine_def())
+        .unwrap();
+    write_padded(&primary, "a", 10, 0);
+
+    let replica_dir = TempDir::new().unwrap();
+    let mut cluster = Cluster {
+        primary,
+        replicas: vec![spawn_replica_on(addr, replica_dir.path()).await],
+    };
+    cluster
+        .wait_for_replica_count(1, Duration::from_secs(5))
+        .await;
+    cluster.wait_converged(Duration::from_secs(10)).await;
+    // Clean stop: the cursor is persisted at the caught-up position.
+    cluster.replicas.pop().unwrap().stop().await;
+    let mgr = cluster.primary.manager.clone();
+    assert!(wait_for(Duration::from_secs(5), || mgr.compaction_floor().is_none()).await);
+
+    // Restart with a cadence that never persists while running, apply
+    // several segments' worth of entries, then crash.
+    cluster.replicas.push(
+        Cluster::spawn_replica_with(
+            addr,
+            ReplicaOpts {
+                wal_dir: Some(replica_dir.path().to_path_buf()),
+                cursor_persist: Some((1_000_000, Duration::from_secs(3600))),
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    cluster
+        .wait_for_replica_count(1, Duration::from_secs(5))
+        .await;
+    let persisted = rstmdb_server::replication::ReplicationCursor::load(replica_dir.path())
+        .unwrap()
+        .unwrap()
+        .primary_offset;
+    write_padded(&cluster.primary, "b", 30, 512);
+    cluster.wait_converged(Duration::from_secs(10)).await;
+    let acked = cluster.replicas[0].client.last_applied_primary_offset();
+    assert!(segment_of(acked) >= segment_of(persisted) + 2);
+    cluster.replicas.pop().unwrap().kill().await;
+
+    // Compaction inside the retention window.
+    let snapshots = TempDir::new().unwrap();
+    compact_via_handler(&cluster.primary, snapshots.path());
+    let wal = cluster.primary.engine.wal();
+    assert!(
+        wal.check_replication_start(persisted, 0).is_ok(),
+        "compaction deleted the crashed replica's persisted position {persisted} \
+         (earliest {:?}, floor {:?})",
+        wal.earliest_offset(),
+        mgr.compaction_floor_holder()
+    );
+
+    cluster
+        .replicas
+        .push(spawn_replica_on(addr, replica_dir.path()).await);
+    cluster.wait_converged(Duration::from_secs(10)).await;
+    assert!(cluster.replicas[0].client.halted().is_none());
+    cluster.assert_parity_after_restart();
     cluster.shutdown();
 }

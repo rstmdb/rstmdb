@@ -434,6 +434,7 @@ fn test_replication_message_framing_roundtrip() {
         ReplicationMessage::ReplicateAck {
             sequence: 1,
             applied_offset: 0,
+            persisted_offset: Some(0),
         },
         ReplicationMessage::ReplicateHeartbeat {
             primary_sequence: 50,

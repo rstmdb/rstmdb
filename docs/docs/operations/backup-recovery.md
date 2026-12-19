@@ -117,6 +117,11 @@ directory is needed. Internally it drives `BACKUP_BEGIN` / `BACKUP_CHUNK` /
 `snapshots/`, streams it to the client in chunks, and the client verifies the
 downloaded bytes (manifest + per-file checksums) before writing them out.
 
+The archive leaves out in-flight temporary files and a replica's
+`wal/replication_cursor.json`. The cursor belongs to that replica's WAL, so a
+node restored from a replica's backup starts without one and resumes by
+sequence number.
+
 ```bash
 # Back up a running server over the protocol:
 rstmdb-cli -s host:7401 backup -o db.rstmbak

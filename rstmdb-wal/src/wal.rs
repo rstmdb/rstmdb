@@ -21,7 +21,8 @@ pub enum FsyncPolicy {
     EveryN(u32),
     /// Fsync after N milliseconds (group commit).
     EveryMs(u32),
-    /// Never fsync automatically (caller must call sync).
+    /// Never fsync automatically (caller must call sync), except that a
+    /// segment is synced once when it is sealed at rotation.
     Never,
 }
 
@@ -284,6 +285,16 @@ impl Wal {
 
     /// Rotates to a new segment with `self.current_segment` already held.
     fn rotate_segment_locked(&self, current: &mut Option<Segment>) -> Result<(), WalError> {
+        // Seal the outgoing segment durably, under every policy: `sync()`
+        // only reaches the current segment, so an unsynced tail left behind
+        // here would never be synced, while a later `sync()` returned Ok.
+        if let Some(old) = current.as_mut() {
+            if old.sync_pending() {
+                old.sync()?;
+                self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         let next_id = self
             .segments
             .read()
@@ -461,7 +472,8 @@ impl Wal {
         }
     }
 
-    /// Forces a sync to disk.
+    /// Forces a sync to disk. Earlier segments were synced when they were
+    /// sealed at rotation, so on Ok every appended record is durable.
     pub fn sync(&self) -> Result<(), WalError> {
         let mut current = self.current_segment.lock();
         if let Some(segment) = current.as_mut() {
@@ -683,27 +695,35 @@ impl Wal {
         // older record would let a cursor there skip deleted entries, while a
         // cleared marker only causes a spurious OFFSET_TOO_OLD at the boundary.
         let marker: Result<Option<u64>, ()> = {
-            let segments = self.segments.read();
+            // Clone the handles and release the map lock before reading: a
+            // segment can be up to its full size, and holding `segments`
+            // meanwhile would block rotation (and so appends).
+            let candidates: Vec<(SegmentId, Arc<Mutex<Segment>>)> = {
+                let segments = self.segments.read();
+                segments_to_delete
+                    .iter()
+                    .rev()
+                    .filter_map(|id| segments.get(id).map(|seg| (*id, seg.clone())))
+                    .collect()
+            };
             let mut found = Ok(None);
-            for seg_id in segments_to_delete.iter().rev() {
-                if let Some(seg) = segments.get(seg_id) {
-                    let records = seg.lock().read_all();
-                    match records {
-                        Ok(records) => {
-                            if let Some((off, _)) = records.last() {
-                                found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
-                                seg_id,
-                                e
-                            );
-                            found = Err(());
+            for (seg_id, seg) in &candidates {
+                let records = seg.lock().read_all();
+                match records {
+                    Ok(records) => {
+                        if let Some((off, _)) = records.last() {
+                            found = Ok(Some(WalOffset::new(*seg_id, *off).as_u64()));
                             break;
                         }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "cannot read WAL segment {} while computing compaction marker: {}; clearing marker",
+                            seg_id,
+                            e
+                        );
+                        found = Err(());
+                        break;
                     }
                 }
             }
@@ -1033,6 +1053,55 @@ mod tests {
         // Verify all entries can still be read
         let entries = wal.read_from(WalOffset::new(1, 0), None).unwrap();
         assert_eq!(entries.len(), 20);
+    }
+
+    /// `sync()` only reaches the current segment, so a segment must be
+    /// synced when it is sealed at rotation: otherwise `sync()` returns Ok
+    /// while earlier segments' tails are still only in the page cache.
+    #[test]
+    fn sync_after_rotation_leaves_no_segment_unsynced() {
+        for policy in [FsyncPolicy::Never, FsyncPolicy::EveryN(1000)] {
+            let dir = TempDir::new().unwrap();
+            let wal = Wal::open(
+                WalConfig::new(dir.path())
+                    .with_segment_size(256)
+                    .with_fsync_policy(policy),
+            )
+            .unwrap();
+            let mut segments = Vec::new();
+            let mut i = 0;
+            while wal.segment_ids().len() < 3 {
+                let (_, off) = wal.append(&small_entry(i)).unwrap();
+                segments.push(off.segment_id());
+                i += 1;
+            }
+            segments.dedup();
+            wal.sync().unwrap();
+            assert!(
+                wal.stats().fsyncs >= segments.len() as u64,
+                "{policy:?}: {} fsyncs for {} segments holding records",
+                wal.stats().fsyncs,
+                segments.len()
+            );
+        }
+    }
+
+    /// Rotation adds no fsync when every write is already synced.
+    #[test]
+    fn rotation_does_not_resync_synced_segments() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(
+            WalConfig::new(dir.path())
+                .with_segment_size(256)
+                .with_fsync_policy(FsyncPolicy::EveryWrite),
+        )
+        .unwrap();
+        let mut writes = 0;
+        while wal.segment_ids().len() < 3 {
+            wal.append(&small_entry(writes)).unwrap();
+            writes += 1;
+        }
+        assert_eq!(wal.stats().fsyncs, writes as u64);
     }
 
     fn small_entry(i: usize) -> WalEntry {

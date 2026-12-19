@@ -611,6 +611,11 @@ pub struct ReplicationConfig {
     pub disconnect_retention_secs: u64,
 }
 
+/// Upper bound for `replication.disconnect_retention_secs` (7 days). The
+/// window covers blips and restarts; a larger value is almost certainly a
+/// mistake, and an unbounded one could overflow when added to a clock.
+pub const MAX_DISCONNECT_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
 impl Default for ReplicationConfig {
     fn default() -> Self {
         Self {
@@ -743,9 +748,14 @@ impl ReplicationConfig {
         }
     }
 
-    /// Returns the disconnected-replica floor retention as Duration.
+    /// Returns the disconnected-replica floor retention as Duration, capped
+    /// at [`MAX_DISCONNECT_RETENTION_SECS`] (which `validate` enforces) so
+    /// adding it to a clock can never overflow, even unvalidated.
     pub fn disconnect_retention(&self) -> Duration {
-        Duration::from_secs(self.disconnect_retention_secs)
+        Duration::from_secs(
+            self.disconnect_retention_secs
+                .min(MAX_DISCONNECT_RETENTION_SECS),
+        )
     }
 
     /// Returns the sync timeout as Duration.
@@ -839,6 +849,12 @@ impl ReplicationConfig {
             return Err(ConfigError::ValidationError(
                 "sync replication mode requires sync_replicas > 0".to_string(),
             ));
+        }
+        if self.disconnect_retention_secs > MAX_DISCONNECT_RETENTION_SECS {
+            return Err(ConfigError::ValidationError(format!(
+                "replication.disconnect_retention_secs must be at most {} (7 days), got {}",
+                MAX_DISCONNECT_RETENTION_SECS, self.disconnect_retention_secs
+            )));
         }
         Ok(())
     }
@@ -971,6 +987,18 @@ mod tests {
         config.mode = ReplicationMode::Sync;
         config.sync_replicas = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_disconnect_retention_upper_bound() {
+        let mut config = ReplicationConfig {
+            disconnect_retention_secs: MAX_DISCONNECT_RETENTION_SECS,
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        config.disconnect_retention_secs = MAX_DISCONNECT_RETENTION_SECS + 1;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("disconnect_retention_secs"), "{err}");
     }
 
     #[test]

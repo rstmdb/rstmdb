@@ -143,6 +143,9 @@ pub struct ReplicaClient {
     /// are skipped, not re-applied. Counted from actual records, never from
     /// sequence arithmetic: a failed append can burn a sequence number.
     pending_skip: parking_lot::Mutex<VecDeque<HeldRecord>>,
+    /// Primary offset of the last cursor stored on disk (where a crash
+    /// would resume), reported to the primary in ACKs.
+    persisted_primary_offset: AtomicU64,
     /// Set when replication must stop for good (see [`Self::halted`]).
     halted: parking_lot::Mutex<Option<String>>,
     /// Receives the halt reason so `/health` and metrics can report it.
@@ -180,7 +183,13 @@ impl ReplicaClient {
         auth_token: Option<String>,
     ) -> Result<Self, String> {
         let last_seq = engine.wal().next_sequence().saturating_sub(1);
-        let resume = initial_position(&engine);
+        let (resume, halted) = match initial_position(&engine) {
+            Ok(resume) => (resume, None),
+            Err(reason) => {
+                tracing::error!("Replication halted: {}", reason);
+                (Resume::default(), Some(reason))
+            }
+        };
 
         // Derive the server host for SNI from `upstream` (strip port).
         let server_host = upstream
@@ -209,7 +218,8 @@ impl ReplicaClient {
             primary_latest_write_ts_ms: Arc::new(AtomicU64::new(0)),
             reconnect_attempts: Arc::new(AtomicU32::new(0)),
             pending_skip: parking_lot::Mutex::new(resume.skip),
-            halted: parking_lot::Mutex::new(None),
+            persisted_primary_offset: AtomicU64::new(resume.primary_offset),
+            halted: parking_lot::Mutex::new(halted),
             metrics: None,
             cursor_local_sequence: AtomicU64::new(resume.local_sequence),
             cursor_local_offset: AtomicU64::new(resume.local_offset),
@@ -224,6 +234,10 @@ impl ReplicaClient {
 
     /// Attaches a metrics handle that is told when replication halts.
     pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        // A client can start halted (bad cursor); report that too.
+        if let Some(reason) = self.halted() {
+            metrics.set_replication_error(Some(reason));
+        }
         self.metrics = Some(metrics);
         self
     }
@@ -375,6 +389,9 @@ impl ReplicaClient {
             _ => return Err("unexpected handshake response".into()),
         }
 
+        // Persisted cursor offset last reported to the primary.
+        let mut reported_persisted = 0u64;
+
         // Stream entries
         loop {
             let n = stream.read(&mut buf).await?;
@@ -405,11 +422,14 @@ impl ReplicaClient {
                                 // ACK every outcome: a duplicate or skipped
                                 // entry is already held locally, and the
                                 // primary's sync barrier (if any) must resolve.
+                                let persisted = self.persisted_primary_offset();
                                 let ack = ReplicationMessage::ReplicateAck {
                                     sequence,
                                     applied_offset: offset,
+                                    persisted_offset: Some(persisted),
                                 };
                                 Self::send_message(&mut stream, &ack).await?;
+                                reported_persisted = persisted;
                             }
                             Err(ProcessError::Halted(reason)) => {
                                 return Err(reason.into());
@@ -457,8 +477,19 @@ impl ReplicaClient {
                                 .store(primary_latest_write_ts_ms, Ordering::Release);
                         }
                         // Let an idle replica's cursor catch up with the time
-                        // cadence even when no further entries arrive.
+                        // cadence even when no further entries arrive, and tell
+                        // the primary, which keeps history from that point.
                         self.maybe_persist_cursor();
+                        let persisted = self.persisted_primary_offset();
+                        if persisted > reported_persisted {
+                            let ack = ReplicationMessage::ReplicateAck {
+                                sequence: self.last_applied_sequence.load(Ordering::Acquire),
+                                applied_offset: self.last_applied_primary_offset(),
+                                persisted_offset: Some(persisted),
+                            };
+                            Self::send_message(&mut stream, &ack).await?;
+                            reported_persisted = persisted;
+                        }
                     }
 
                     _ => {
@@ -621,7 +652,8 @@ impl ReplicaClient {
         if local_offset == 0 {
             return;
         }
-        st.unpersisted = 0;
+        // `last` rate-limits retries; `unpersisted` is cleared only once the
+        // cursor is stored, so a failed persist is retried on the next tick.
         st.last = Instant::now();
         if let Err(e) = self.engine.wal().sync() {
             tracing::warn!("Replica cursor not persisted: WAL sync failed: {}", e);
@@ -632,8 +664,13 @@ impl ReplicaClient {
             local_sequence,
             local_offset,
         };
-        if let Err(e) = cursor.store(self.engine.wal().dir()) {
-            tracing::warn!("Failed to persist replica cursor: {}", e);
+        match cursor.store(self.engine.wal().dir()) {
+            Ok(()) => {
+                st.unpersisted = 0;
+                self.persisted_primary_offset
+                    .fetch_max(primary_offset, Ordering::Release);
+            }
+            Err(e) => tracing::warn!("Failed to persist replica cursor: {}", e),
         }
     }
 
@@ -652,6 +689,11 @@ impl ReplicaClient {
             }
             *h = Some(reason);
         }
+    }
+
+    /// Primary WAL offset of the cursor last stored on disk.
+    pub fn persisted_primary_offset(&self) -> u64 {
+        self.persisted_primary_offset.load(Ordering::Acquire)
     }
 
     /// Highest primary WAL offset this replica holds.
@@ -733,55 +775,59 @@ struct Resume {
     skip: VecDeque<HeldRecord>,
 }
 
-/// Resume position from the persisted cursor. Any doubt about the cursor
-/// selects the no-cursor path (`Resume::default()`), which is today's
-/// sequence-filter behaviour.
-fn initial_position(engine: &StateMachineEngine) -> Resume {
+/// Resume position from the persisted cursor.
+///
+/// No cursor file (a fresh replica, or the first start after an upgrade)
+/// selects the sequence-filter path (`Resume::default()`). A cursor that
+/// exists but cannot be trusted is an error, and the replica halts: the
+/// sequence path is only approximate (local sequences can run ahead of the
+/// primary's), so silently falling back to it could skip primary entries.
+fn initial_position(engine: &StateMachineEngine) -> Result<Resume, String> {
+    const REBUILD: &str = "rebuild this replica: stop it, empty its data dir and \
+                           restore a recent primary backup (snapshots + WAL) into it";
     let wal = engine.wal();
     let cursor = match ReplicationCursor::load(wal.dir()) {
         Ok(Some(c)) => c,
-        Ok(None) => return Resume::default(),
+        Ok(None) => return Ok(Resume::default()),
         Err(e) => {
-            tracing::warn!("Cannot read replica cursor, resuming by sequence: {}", e);
-            return Resume::default();
+            return Err(format!(
+                "cannot read replication cursor in {}: {}; {}",
+                wal.dir().display(),
+                e,
+                REBUILD
+            ))
         }
     };
     if cursor.primary_offset == 0 {
         // Offset 0 makes the primary filter by sequence, which already
         // excludes everything held locally: skipping on top would drop data.
-        return Resume::default();
+        return Ok(Resume::default());
     }
     if cursor.local_offset == 0 {
-        tracing::warn!(
-            "Ignoring replica cursor without a local offset (primary_offset={}); \
-             resuming by sequence",
-            cursor.primary_offset
-        );
-        return Resume::default();
+        return Err(format!(
+            "replication cursor has no local offset (primary_offset={}); {}",
+            cursor.primary_offset, REBUILD
+        ));
     }
-    let records = match wal.read_payloads_from(WalOffset::from_u64(cursor.local_offset), None) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                "Cannot read local WAL after replica cursor, resuming by sequence: {}",
-                e
-            );
-            return Resume::default();
-        }
-    };
+    let records = wal
+        .read_payloads_from(WalOffset::from_u64(cursor.local_offset), None)
+        .map_err(|e| {
+            format!(
+                "cannot read the local WAL after the replication cursor: {}; {}",
+                e, REBUILD
+            )
+        })?;
     // The cursor must name a record the WAL holds. Otherwise (e.g. a WAL
     // restored from an older backup) resuming from it would skip entries.
     match records.first() {
         Some((seq, off, _))
             if off.as_u64() == cursor.local_offset && *seq == cursor.local_sequence => {}
         _ => {
-            tracing::warn!(
-                "Ignoring replica cursor that does not match the local WAL \
-                 (local_sequence={}, local_offset={}); resuming by sequence",
-                cursor.local_sequence,
-                cursor.local_offset
-            );
-            return Resume::default();
+            return Err(format!(
+                "replication cursor does not match the local WAL \
+                 (local_sequence={}, local_offset={}); {}",
+                cursor.local_sequence, cursor.local_offset, REBUILD
+            ))
         }
     }
     let skip: VecDeque<HeldRecord> = records
@@ -801,12 +847,12 @@ fn initial_position(engine: &StateMachineEngine) -> Resume {
         cursor.local_offset,
         skip.len()
     );
-    Resume {
+    Ok(Resume {
         primary_offset: cursor.primary_offset,
         local_sequence: cursor.local_sequence,
         local_offset: cursor.local_offset,
         skip,
-    }
+    })
 }
 
 /// Computes a capped exponential backoff with full jitter.
@@ -929,6 +975,34 @@ mod tests {
         assert_eq!(cursor.local_offset, head.1.as_u64());
     }
 
+    /// A failed persist keeps the entries counted as unpersisted, so the
+    /// next heartbeat retries it even on an idle replica.
+    #[test]
+    fn failed_cursor_persist_is_retried() {
+        let (_p, entries) = primary_entries(2);
+        let dir = TempDir::new().unwrap();
+        let engine = replica_engine(dir.path());
+        let c = client(engine).with_cursor_persist(u64::MAX, Duration::ZERO);
+
+        // The cursor cannot be renamed into place: every persist fails.
+        let path = ReplicationCursor::path(dir.path());
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("blocker"), b"x").unwrap();
+        let mut last_offset = 0;
+        for (off, e) in entries.iter().cloned() {
+            c.process_replicated_entry(off, e, 0).unwrap();
+            last_offset = off;
+        }
+        c.persist_cursor();
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(ReplicationCursor::load(dir.path()).unwrap().is_none());
+
+        // No new entries: only a retry can write the cursor now.
+        c.maybe_persist_cursor();
+        let cursor = ReplicationCursor::load(dir.path()).unwrap();
+        assert_eq!(cursor.map(|c| c.primary_offset), Some(last_offset));
+    }
+
     #[test]
     fn duplicate_offset_is_not_applied() {
         let (_p, entries) = primary_entries(2);
@@ -1029,10 +1103,22 @@ mod tests {
         assert_eq!(engine.get_all_instances().len(), 9);
     }
 
+    /// Asserts `c` started halted on a cursor problem, left the cursor file
+    /// in place, and resumes from nowhere.
+    fn assert_halted_on_cursor(c: &ReplicaClient, dir: &std::path::Path, needle: &str) {
+        let reason = c.halted().expect("replica must halt on a bad cursor");
+        assert!(reason.contains(needle), "reason: {reason}");
+        assert!(reason.contains("rebuild"), "reason: {reason}");
+        assert_eq!(c.last_applied_primary_offset(), 0);
+        assert_eq!(c.pending_skip(), 0);
+        assert!(ReplicationCursor::path(dir).exists(), "cursor must be kept");
+    }
+
     /// A cursor claiming more local entries than the WAL holds (e.g. a WAL
-    /// restored from an older backup) is ignored: sequence path instead.
+    /// restored from an older backup) cannot be trusted, and the sequence
+    /// path could skip primary entries if local sequences ran ahead: halt.
     #[test]
-    fn cursor_ahead_of_wal_is_ignored() {
+    fn cursor_ahead_of_wal_halts() {
         let dir = TempDir::new().unwrap();
         let engine = replica_engine(dir.path());
         ReplicationCursor {
@@ -1043,8 +1129,20 @@ mod tests {
         .store(dir.path())
         .unwrap();
         let c = client(engine);
-        assert_eq!(c.last_applied_primary_offset(), 0);
-        assert_eq!(c.pending_skip(), 0);
+        assert_halted_on_cursor(&c, dir.path(), "does not match the local WAL");
+    }
+
+    /// An unreadable cursor file is not the same as a missing one: halt.
+    #[test]
+    fn corrupt_cursor_halts_and_reports_metrics() {
+        let dir = TempDir::new().unwrap();
+        let engine = replica_engine(dir.path());
+        std::fs::write(ReplicationCursor::path(dir.path()), b"{\"primary_").unwrap();
+        let metrics = Arc::new(crate::metrics::Metrics::new().unwrap());
+        let c = client(engine).with_metrics(metrics.clone());
+        assert_halted_on_cursor(&c, dir.path(), "cannot read");
+        let err = metrics.check_health().unwrap_err();
+        assert!(err.contains("cannot read"), "health: {err}");
     }
 
     /// A cursor with primary offset 0 carries no position (the primary would
@@ -1072,11 +1170,11 @@ mod tests {
         assert_eq!(c.pending_skip(), 0);
     }
 
-    /// A cursor with a primary position but no local offset (written before
-    /// the field existed) cannot locate its local record: fall back to the
-    /// no-cursor path rather than guess.
+    /// A cursor with a primary position but no local offset cannot locate
+    /// its local record (no released version wrote such a file): halt
+    /// rather than guess.
     #[test]
-    fn cursor_without_local_offset_is_ignored() {
+    fn cursor_without_local_offset_halts() {
         let (_p, entries) = primary_entries(2);
         let dir = TempDir::new().unwrap();
         {
@@ -1094,8 +1192,7 @@ mod tests {
         .store(dir.path())
         .unwrap();
         let c = client(replica_engine(dir.path()));
-        assert_eq!(c.last_applied_primary_offset(), 0);
-        assert_eq!(c.pending_skip(), 0);
+        assert_halted_on_cursor(&c, dir.path(), "no local offset");
     }
 
     /// A failed WAL append can consume a sequence number without writing a
