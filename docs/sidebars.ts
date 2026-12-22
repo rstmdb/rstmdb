@@ -13,6 +13,7 @@ const sidebars: SidebarsConfig = {
         'concepts/instances',
         'concepts/events',
         'concepts/guards',
+        'concepts/valid-time',
         'concepts/wal',
       ],
     },

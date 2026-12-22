@@ -599,6 +599,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// docs/concepts/valid-time.md: epoch-millisecond valid times compare
+    /// exactly in guards; ISO-8601 strings never satisfy an ordering.
+    #[test]
+    fn epoch_millis_compare_and_iso_strings_do_not() {
+        let guard = GuardExpr::parse("ctx.valid_from >= 1704067200000").unwrap();
+        assert!(guard.evaluate(&json!({"valid_from": 1_704_067_200_000_i64})));
+        assert!(!guard.evaluate(&json!({"valid_from": 1_704_067_199_999_i64})));
+        assert!(!guard.evaluate(&json!({"valid_from": "2024-06-01T00:00:00Z"})));
+        assert!(!guard.evaluate(&json!({})));
+    }
+
     #[test]
     fn test_truthy_check() {
         let guard = GuardExpr::parse("ctx.enabled").unwrap();

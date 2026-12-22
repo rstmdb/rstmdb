@@ -163,8 +163,8 @@ Lists instances with optional filtering.
         "machine": "order",
         "version": 1,
         "state": "pending",
-        "created_at": 1705312200,
-        "updated_at": 1705312201,
+        "created_at": 1705312200000,
+        "updated_at": 1705312201000,
         "last_wal_offset": 5
       },
       {
@@ -172,8 +172,8 @@ Lists instances with optional filtering.
         "machine": "order",
         "version": 1,
         "state": "pending",
-        "created_at": 1705312500,
-        "updated_at": 1705312500,
+        "created_at": 1705312500000,
+        "updated_at": 1705312500000,
         "last_wal_offset": 8
       }
     ],

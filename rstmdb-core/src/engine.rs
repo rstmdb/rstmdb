@@ -2256,6 +2256,41 @@ mod tests {
         def
     }
 
+    /// Guards see the context from before the event: the event's own
+    /// payload cannot satisfy them (docs/concepts/valid-time.md relies on
+    /// this, and so does any compare-and-set use of guards).
+    #[test]
+    fn guard_does_not_see_the_incoming_payload() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("o", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("o", "PAY", json!({}), None, None, None, None)
+            .unwrap();
+
+        // SHIP is guarded on ctx.items_ready; carrying it in the payload
+        // does not pass the guard, and nothing is merged.
+        let err = engine
+            .apply_event(
+                "o",
+                "SHIP",
+                json!({"items_ready": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::GuardFailed { .. }), "{err:?}");
+        let inst = engine.get_instance("o").unwrap();
+        assert_eq!(inst.state, "paid");
+        assert!(inst.ctx.get("items_ready").is_none());
+    }
+
     #[test]
     fn test_strict_guards_reject_missing_negated_field() {
         let (_dir, engine) = test_engine();
