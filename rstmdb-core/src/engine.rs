@@ -2084,10 +2084,10 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
     }
 }
 
-/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
 /// Tombstones purged per exclusive write-gate acquisition.
 const PURGE_BATCH: usize = 1024;
 
+/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
 fn tombstone_expired(instance: &Instance, cutoff_ms: i64) -> bool {
     instance.is_deleted() && instance.deleted_at.is_some_and(|t| t <= cutoff_ms)
 }
