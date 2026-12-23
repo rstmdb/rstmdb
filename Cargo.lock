@@ -1426,6 +1426,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "prometheus",
+ "proptest",
  "rstmdb-backup",
  "rstmdb-client",
  "rstmdb-core",
