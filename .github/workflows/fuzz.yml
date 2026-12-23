@@ -1,0 +1,71 @@
+name: Fuzz
+
+# Short runs on pull requests that touch an input parser, longer runs every
+# night. Each target keeps its corpus in the Actions cache so coverage grows
+# across runs; a crash uploads the reproducer as an artifact.
+
+on:
+  pull_request:
+    branches: [master, main]
+    paths:
+      - "rstmdb-protocol/**"
+      - "rstmdb-core/src/guard.rs"
+      - "rstmdb-wal/src/entry.rs"
+      - "rstmdb-server/src/handler.rs"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "600"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: microlayer-linux-4x
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - frame_decode
+          - request_decode
+          - guard_parse_eval
+          - wal_record_decode
+          - command_handler
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Check formatting
+        run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Run
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || inputs.seconds || '300' }}
+        run: |
+          cargo fuzz run ${{ matrix.target }} -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096
+      - name: Upload crash
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
