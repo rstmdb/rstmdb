@@ -46,9 +46,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-fuzz
+      # taiki-e/install-action needs /dev/fd, which the self-hosted runners
+      # lack. rust-cache keeps ~/.cargo/bin, so this builds once.
+      - name: Install cargo-fuzz
+        run: cargo fuzz --version || cargo install cargo-fuzz --locked
       - name: Check formatting
         run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
       - name: Restore corpus
