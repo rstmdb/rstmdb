@@ -849,6 +849,31 @@ mod tests {
             .with_fsync_policy(FsyncPolicy::EveryWrite)
     }
 
+    /// Found by the `appended_entries_read_back_after_reopen` property:
+    /// without serde_json's `float_roundtrip` feature this value came back one
+    /// ulp off, so an instance's context changed across a restart and on
+    /// replicas.
+    #[test]
+    fn float_survives_wal_round_trip() {
+        let x = 7.843_103_089_370_953e-178_f64;
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        let entry = WalEntry::CreateInstance {
+            instance_id: "i".into(),
+            machine: "m".into(),
+            version: 1,
+            initial_state: "a".into(),
+            initial_ctx: serde_json::json!({ "x": x }),
+            idempotency_key: None,
+        };
+        wal.append(&entry).unwrap();
+        let read = wal.read_from(WalOffset::new(0, 0), None).unwrap();
+        let WalEntry::CreateInstance { initial_ctx, .. } = &read[0].2 else {
+            panic!("unexpected entry {:?}", read[0].2);
+        };
+        assert_eq!(initial_ctx["x"].as_f64(), Some(x));
+    }
+
     #[test]
     fn read_payloads_from_returns_appended_bytes() {
         let dir = TempDir::new().unwrap();
