@@ -21,8 +21,8 @@ An instance contains:
     "total": 99.99,
     "items": ["item-1", "item-2"]
   },
-  "created_at": "2024-01-15T10:30:00Z",
-  "updated_at": "2024-01-15T11:45:00Z"
+  "created_at": 1705314600000,
+  "updated_at": 1705319100000
 }
 ```
 
@@ -35,8 +35,8 @@ An instance contains:
 | `version` | `integer` | Version of the state machine |
 | `state` | `string` | Current state |
 | `context` | `object` | Arbitrary JSON data |
-| `created_at` | `datetime` | Creation timestamp |
-| `updated_at` | `datetime` | Last modification timestamp |
+| `created_at` | `integer` | When this node created or loaded the instance (Unix ms). Not durable history: see [Valid Time](./valid-time#dont-use-created_at--updated_at-as-transaction-time) |
+| `updated_at` | `integer` | When this node last changed the instance (Unix ms). Same caveat as `created_at` |
 
 ## Creating Instances
 

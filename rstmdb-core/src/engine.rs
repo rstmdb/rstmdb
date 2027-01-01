@@ -2084,10 +2084,10 @@ fn merge_ctx(ctx: &Value, payload: &Value) -> Value {
     }
 }
 
-/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
 /// Tombstones purged per exclusive write-gate acquisition.
 const PURGE_BATCH: usize = 1024;
 
+/// True when `instance` is a tombstone deleted at or before `cutoff_ms`.
 fn tombstone_expired(instance: &Instance, cutoff_ms: i64) -> bool {
     instance.is_deleted() && instance.deleted_at.is_some_and(|t| t <= cutoff_ms)
 }
@@ -2254,6 +2254,41 @@ mod tests {
             def["strict_guards"] = json!(true);
         }
         def
+    }
+
+    /// Guards see the context from before the event: the event's own
+    /// payload cannot satisfy them (docs/concepts/valid-time.md relies on
+    /// this, and so does any compare-and-set use of guards).
+    #[test]
+    fn guard_does_not_see_the_incoming_payload() {
+        let (_dir, engine) = test_engine();
+        engine
+            .put_machine("order", 1, &sample_definition())
+            .unwrap();
+        engine
+            .create_instance("o", "order", 1, json!({}), None)
+            .unwrap();
+        engine
+            .apply_event("o", "PAY", json!({}), None, None, None, None)
+            .unwrap();
+
+        // SHIP is guarded on ctx.items_ready; carrying it in the payload
+        // does not pass the guard, and nothing is merged.
+        let err = engine
+            .apply_event(
+                "o",
+                "SHIP",
+                json!({"items_ready": true}),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::GuardFailed { .. }), "{err:?}");
+        let inst = engine.get_instance("o").unwrap();
+        assert_eq!(inst.state, "paid");
+        assert!(inst.ctx.get("items_ready").is_none());
     }
 
     #[test]
