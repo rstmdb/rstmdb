@@ -82,6 +82,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // Arms the I/O fail points named in FAILPOINTS (crash-test builds only).
+    #[cfg(feature = "failpoints")]
+    let _failpoints = {
+        tracing::warn!(
+            "Built with fail points: FAILPOINTS={:?}",
+            std::env::var("FAILPOINTS").ok()
+        );
+        fail::FailScenario::setup()
+    };
+
     match Cli::parse().command {
         None | Some(Command::Serve) => serve().await,
         Some(Command::Backup(args)) => run_backup(args),
@@ -625,7 +635,8 @@ fn wal_head(data_dir: &Path) -> (u64, u64) {
     if !has_segments {
         return (0, 0);
     }
-    match Wal::open(WalConfig::new(&wal_dir).with_fsync_policy(FsyncPolicy::Never)) {
+    // Read-only: a server may be running on this data dir.
+    match Wal::open_read_only(WalConfig::new(&wal_dir).with_fsync_policy(FsyncPolicy::Never)) {
         Ok(wal) => {
             let seq = wal.next_sequence().saturating_sub(1);
             let off = wal.latest_offset().map(|o| o.as_u64()).unwrap_or(0);

@@ -149,9 +149,10 @@ pub struct Wal {
     writes_since_sync: AtomicU64,
     /// Is the WAL closed?
     closed: AtomicBool,
-    /// Set once the open segment is found deleted or replaced on disk:
-    /// `(path, reason)`. Every append is refused from then on.
-    detached: std::sync::OnceLock<(String, String)>,
+    /// Set once the WAL must refuse writes until restart: the open segment
+    /// was found deleted or replaced on disk, or a write or fsync failed
+    /// (see [`WalError::is_fail_closed`]). Every append is refused from then on.
+    detached: std::sync::OnceLock<WalError>,
     /// Start offset of the last record in the newest compacted-away segment.
     compacted_through: Mutex<Option<u64>>,
     /// Serializes `compact_before`: marker computation, marker store/clear and
@@ -199,8 +200,22 @@ impl Wal {
     /// assert_eq!(entries.len(), 1);
     /// ```
     pub fn open(config: WalConfig) -> Result<Self, WalError> {
-        // Create directory if it doesn't exist
-        std::fs::create_dir_all(&config.dir)?;
+        Self::open_with(config, false)
+    }
+
+    /// Opens an existing WAL only to read it, for example to read its head
+    /// while a server is writing it. Nothing on disk is changed: no directory
+    /// or segment is created, and a partial record at the end of the newest
+    /// segment (possibly an append still in progress) is left alone. Every
+    /// write is refused.
+    pub fn open_read_only(config: WalConfig) -> Result<Self, WalError> {
+        Self::open_with(config, true)
+    }
+
+    fn open_with(config: WalConfig, read_only: bool) -> Result<Self, WalError> {
+        if !read_only {
+            std::fs::create_dir_all(&config.dir)?;
+        }
 
         let wal = Self {
             config: config.clone(),
@@ -221,16 +236,27 @@ impl Wal {
             append_hook: parking_lot::Mutex::new(None),
         };
 
+        if read_only {
+            let _ = wal
+                .detached
+                .set(WalError::InvalidState("WAL opened read-only".to_string()));
+        }
+
         // Recover existing segments
-        wal.recover()?;
+        wal.recover(!read_only)?;
 
         Ok(wal)
     }
 
-    /// Recovers the WAL from existing segments.
-    fn recover(&self) -> Result<(), WalError> {
+    /// Recovers the WAL from existing segments. With `repair`, a torn record
+    /// at the end of the newest segment is cut off and an empty WAL gets its
+    /// first segment.
+    fn recover(&self, repair: bool) -> Result<(), WalError> {
         let segment_ids = SegmentScanner::list_segments(&self.config.dir)?;
 
+        if segment_ids.is_empty() && !repair {
+            return Ok(());
+        }
         if segment_ids.is_empty() {
             // No existing segments, create first one
             self.rotate_segment()?;
@@ -240,6 +266,7 @@ impl Wal {
         let mut max_sequence = 0u64;
 
         // Open all segments and find max sequence
+        let newest = *segment_ids.last().unwrap();
         for &seg_id in &segment_ids {
             let mut segment = Segment::open(&self.config.dir, seg_id, self.config.segment_size)?;
 
@@ -247,6 +274,40 @@ impl Wal {
             let records = segment.read_all()?;
             for (_, record) in &records {
                 max_sequence = max_sequence.max(record.header.sequence);
+            }
+
+            // A crash mid-append leaves part of a record at the end of the
+            // newest segment (older ones were synced whole when sealed). Cut
+            // it off before writing again: an append behind it would be
+            // unreadable, as the next recovery stops at the torn record.
+            if seg_id == newest && repair {
+                let end = records
+                    .last()
+                    .map_or(0, |(offset, record)| offset + record.disk_size() as u64);
+                if end < segment.size() && !is_torn_tail(&read_tail(segment.path(), end)?) {
+                    // Reading stopped at zeroes with more data behind them:
+                    // damage, not an interrupted append. Cutting here would
+                    // delete whatever follows.
+                    return Err(WalError::InvalidState(format!(
+                        "WAL segment {} cannot be read past offset {} but holds {} more \
+                         bytes that are not a partial record; refusing to open rather \
+                         than discard them. Keep a copy of the WAL directory, then \
+                         restore the data directory from a backup or a replica",
+                        segment.path().display(),
+                        end,
+                        segment.size() - end
+                    )));
+                }
+                if end < segment.size() {
+                    tracing::warn!(
+                        "WAL segment {} ends in a partial record (a write interrupted by a \
+                         crash): truncating it from {} to {} bytes",
+                        segment.path().display(),
+                        segment.size(),
+                        end
+                    );
+                    segment.truncate_at(end)?;
+                }
             }
 
             self.segments
@@ -290,8 +351,7 @@ impl Wal {
         // here would never be synced, while a later `sync()` returned Ok.
         if let Some(old) = current.as_mut() {
             if old.sync_pending() {
-                old.sync()?;
-                self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+                self.sync_segment(old)?;
             }
         }
 
@@ -389,7 +449,22 @@ impl Wal {
 
         let segment = current.as_mut().unwrap();
         let segment_id = segment.id();
-        let offset = segment.append(&record)?;
+        let offset = match segment.append(&record) {
+            Ok(offset) => offset,
+            Err(e @ WalError::WriteFailed { .. }) => return Err(self.latch(e)),
+            Err(e) => {
+                // Nothing of the record is left on disk: hand its sequence
+                // back (unless a later one was already taken), so the WAL
+                // has no gap that would make a replica look too far behind.
+                let _ = self.next_sequence.compare_exchange(
+                    sequence + 1,
+                    sequence,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                return Err(e);
+            }
+        };
 
         // Update I/O statistics
         self.stats_bytes_written
@@ -400,13 +475,11 @@ impl Wal {
         let writes = self.writes_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
         match self.config.fsync_policy {
             FsyncPolicy::EveryWrite => {
-                segment.sync()?;
-                self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+                self.sync_segment(segment)?;
                 self.writes_since_sync.store(0, Ordering::Relaxed);
             }
             FsyncPolicy::EveryN(n) if writes >= n as u64 => {
-                segment.sync()?;
-                self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+                self.sync_segment(segment)?;
                 self.writes_since_sync.store(0, Ordering::Relaxed);
             }
             _ => {}
@@ -417,12 +490,53 @@ impl Wal {
 
     /// Returns the sticky error once the WAL has been detached.
     fn detached_error(&self) -> Option<WalError> {
-        self.detached
-            .get()
-            .map(|(path, reason)| WalError::SegmentDetached {
+        self.detached.get().map(|e| match e {
+            WalError::InvalidState(reason) => WalError::InvalidState(reason.clone()),
+            WalError::SegmentDetached { path, reason } => WalError::SegmentDetached {
                 path: path.clone(),
                 reason: reason.clone(),
-            })
+            },
+            WalError::WriteFailed { path, reason } => WalError::WriteFailed {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+            other => WalError::InvalidState(other.to_string()),
+        })
+    }
+
+    /// Latches `err` (a fail-closed error) as the WAL's sticky state, unless
+    /// one is already latched, and returns the sticky error.
+    fn latch(&self, err: WalError) -> WalError {
+        debug_assert!(err.is_fail_closed());
+        let message = err.to_string();
+        if self.detached.set(err).is_ok() {
+            tracing::error!(
+                "{}. The write that failed may or may not be present after a restart; \
+                 writes acknowledged before it are durable.",
+                message
+            );
+        }
+        self.detached_error().expect("latched above")
+    }
+
+    /// Fsyncs `segment`. A failed fsync latches the WAL closed: the kernel
+    /// may already have dropped the dirty pages, so a later fsync that
+    /// succeeds would not make them durable.
+    fn sync_segment(&self, segment: &mut Segment) -> Result<(), WalError> {
+        // Checked under the segment lock the caller holds: a `sync()` that
+        // waited for the lock while an append's fsync failed must not retry
+        // the fsync and report success.
+        if let Some(err) = self.detached_error() {
+            return Err(err);
+        }
+        if let Err(e) = segment.sync() {
+            return Err(self.latch(WalError::WriteFailed {
+                path: segment.path().display().to_string(),
+                reason: format!("fsync failed: {e}"),
+            }));
+        }
+        self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Verifies that `segment` is still the file at its path; on the first
@@ -434,7 +548,11 @@ impl Wal {
         }
         if let Err(reason) = segment.verify_on_disk() {
             let path = segment.path().display().to_string();
-            if self.detached.set((path.clone(), reason.clone())).is_ok() {
+            let latched = WalError::SegmentDetached {
+                path: path.clone(),
+                reason: reason.clone(),
+            };
+            if self.detached.set(latched).is_ok() {
                 tracing::error!(
                     "WAL segment {} is no longer the file this server writes to ({}); \
                      refusing all writes until restart. Previously acknowledged writes \
@@ -453,7 +571,8 @@ impl Wal {
         Ok(())
     }
 
-    /// Returns `true` if the WAL has already latched into a detached fail-closed state.
+    /// Returns `true` if the WAL has already latched into a fail-closed state
+    /// (detached segment or failed write; see [`WalError::is_fail_closed`]).
     pub fn is_detached(&self) -> bool {
         self.detached.get().is_some()
     }
@@ -475,10 +594,12 @@ impl Wal {
     /// Forces a sync to disk. Earlier segments were synced when they were
     /// sealed at rotation, so on Ok every appended record is durable.
     pub fn sync(&self) -> Result<(), WalError> {
+        if let Some(err) = self.detached_error() {
+            return Err(err);
+        }
         let mut current = self.current_segment.lock();
         if let Some(segment) = current.as_mut() {
-            segment.sync()?;
-            self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+            self.sync_segment(segment)?;
         }
         self.writes_since_sync.store(0, Ordering::Relaxed);
         Ok(())
@@ -760,6 +881,7 @@ impl Wal {
 
                 // Delete the file
                 if path.exists() {
+                    crate::failpoint::check(crate::failpoint::COMPACT_UNLINK)?;
                     std::fs::remove_file(&path)?;
                     tracing::info!("Compacted WAL segment {}", seg_id);
                     deleted += 1;
@@ -834,6 +956,31 @@ impl WalReader {
     pub fn latest_offset(&self) -> Option<WalOffset> {
         self.wal.latest_offset()
     }
+}
+
+/// The bytes of the file at `path` from `from` to its end.
+fn read_tail(path: &std::path::Path, from: u64) -> Result<Vec<u8>, WalError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    Ok(tail)
+}
+
+/// Whether `tail`, the bytes after the last complete record of a segment,
+/// is what an interrupted append leaves: less than a header, a header whose
+/// record runs past the end of the file, or zeroes (the file grew but the
+/// data never reached the disk).
+fn is_torn_tail(tail: &[u8]) -> bool {
+    if tail.len() < RECORD_HEADER_SIZE || tail.iter().all(|&b| b == 0) {
+        return true;
+    }
+    if tail[0..4] != crate::entry::WAL_MAGIC {
+        return false;
+    }
+    let payload_len = u32::from_be_bytes([tail[8], tail[9], tail[10], tail[11]]) as usize;
+    RECORD_HEADER_SIZE + payload_len > tail.len()
 }
 
 #[cfg(test)]

@@ -7,10 +7,11 @@
 
 use crate::entry::{WalRecord, WAL_MAGIC};
 use crate::error::WalError;
+use crate::failpoint;
 use crate::RECORD_HEADER_SIZE;
 use bytes::BytesMut;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Segment identifier (monotonically increasing).
@@ -81,12 +82,16 @@ pub struct Segment {
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<(), WalError> {
+    failpoint::check(failpoint::SEGMENT_DIR_SYNC)?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
+/// Windows cannot fsync a directory; the fail point still marks the step so
+/// fault-injection tests behave the same on every platform.
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> Result<(), WalError> {
+    failpoint::check(failpoint::SEGMENT_DIR_SYNC)?;
     Ok(())
 }
 
@@ -94,14 +99,20 @@ impl Segment {
     /// Creates a new segment file.
     pub fn create(dir: &Path, id: SegmentId, max_size: u64) -> Result<Self, WalError> {
         let path = dir.join(segment_filename(id));
+        failpoint::check(failpoint::SEGMENT_CREATE)?;
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&path)?;
         // Persist the new directory entry: without it a record fsynced into
-        // this segment can vanish with the file after a power loss.
-        sync_dir(dir)?;
+        // this segment can vanish with the file after a power loss. If that
+        // fails, remove the file so a retry can create the segment again.
+        if let Err(e) = sync_dir(dir) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
         let identity = FileIdentity::of(&file.metadata()?);
 
         Ok(Self {
@@ -183,7 +194,22 @@ impl Segment {
         let offset = self.size;
 
         self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&encoded)?;
+        if let Err(e) = failpoint::write_all(failpoint::SEGMENT_WRITE, &mut self.file, &encoded) {
+            // Part of the record may be on disk. Cut it off, or the next
+            // record would land behind a torn one and recovery would stop
+            // there (or refuse to open).
+            let cut = failpoint::check(failpoint::SEGMENT_ROLLBACK)
+                .and_then(|()| self.file.set_len(offset));
+            return match cut {
+                Ok(()) => Err(e.into()),
+                Err(cut) => Err(WalError::WriteFailed {
+                    path: self.path.display().to_string(),
+                    reason: format!(
+                        "write failed ({e}) and the partial record could not be removed ({cut})"
+                    ),
+                }),
+            };
+        }
         self.size += encoded.len() as u64;
         self.sync_pending = true;
         note_boundary(&mut self.index, offset);
@@ -199,6 +225,7 @@ impl Segment {
     /// Syncs the segment to disk.
     pub fn sync(&mut self) -> Result<(), WalError> {
         if self.sync_pending {
+            failpoint::check(failpoint::SEGMENT_SYNC)?;
             self.file.sync_data()?;
             self.sync_pending = false;
         }
@@ -350,10 +377,14 @@ impl Segment {
 
     /// Truncates the segment at the given offset (for recovery from partial writes).
     pub fn truncate_at(&mut self, offset: u64) -> Result<(), WalError> {
+        failpoint::check(failpoint::SEGMENT_TRUNCATE)?;
         self.file.set_len(offset)?;
         self.size = offset;
         self.index.retain(|&c| c < offset);
         self.file.seek(SeekFrom::End(0))?;
+        // The new length must be durable too, or a power loss could bring
+        // the cut bytes back.
+        self.sync_pending = true;
         self.sync()?;
         Ok(())
     }
@@ -700,7 +731,7 @@ mod tests {
             let mut f = OpenOptions::new().write(true).open(segment.path()).unwrap();
             f.seek(SeekFrom::Start(bad + RECORD_HEADER_SIZE as u64 + 1))
                 .unwrap();
-            f.write_all(b"#").unwrap();
+            std::io::Write::write_all(&mut f, b"#").unwrap();
         }
 
         assert!(segment.read_from(bad, None).is_err());
