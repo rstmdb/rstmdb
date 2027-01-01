@@ -11,7 +11,7 @@
 //! tests do not simulate power loss (unsynced page-cache contents vanishing,
 //! reordered writes); see the WAL docs for what fsync policies guarantee.
 
-use rstmdb_client::{Client, ConnectionConfig};
+use rstmdb_client::{Client, ClientError, ConnectionConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -95,24 +95,6 @@ impl Server {
         client
     }
 
-    /// Runs `request` unless the process dies first (`Err(None)`): the
-    /// client does not fail a request in flight when the connection drops,
-    /// it waits for its timeout.
-    async fn guard<T, E>(
-        &self,
-        request: impl std::future::Future<Output = Result<T, E>>,
-    ) -> Result<T, Option<E>> {
-        let died = async {
-            while self.child.lock().unwrap().try_wait().unwrap().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::select! {
-            r = request => r.map_err(Some),
-            _ = died => Err(None),
-        }
-    }
-
     /// SIGKILL (TerminateProcess on Windows) after `delay`, from another
     /// thread, while the caller keeps writing.
     fn kill_after(&self, delay: Duration) -> std::thread::JoinHandle<()> {
@@ -167,6 +149,15 @@ fn log_tail(data: &Path) -> String {
     lines[lines.len().saturating_sub(30)..].join("\n")
 }
 
+/// A request fails here only because the server died: the client must
+/// report the dropped connection at once, not wait for its timeout.
+fn assert_dropped(e: &ClientError) {
+    assert!(
+        matches!(e, ClientError::ConnectionClosed | ClientError::Io(_)),
+        "request failed with {e:?}, not a dropped connection"
+    );
+}
+
 /// What an instance looks like: its state and the `n` of the last event.
 type Seen = (String, i64);
 
@@ -188,7 +179,7 @@ impl Model {
 
     /// Runs writes until one fails (the server died) or `max` succeed,
     /// with a COMPACT every `compact_every` writes.
-    async fn run(&mut self, server: &Server, client: &Client, max: usize, compact_every: usize) {
+    async fn run(&mut self, client: &Client, max: usize, compact_every: usize) {
         assert!(self.in_flight.is_none());
         self.failed = false;
         for done in 0..max {
@@ -199,14 +190,8 @@ impl Model {
             let (result, next) = match self.acked.get(&id) {
                 None => {
                     let next = ("a".to_string(), n);
-                    let r = server
-                        .guard(client.create_instance(
-                            "m",
-                            1,
-                            Some(&id),
-                            Some(json!({"n": n, "pad": pad})),
-                            None,
-                        ))
+                    let r = client
+                        .create_instance("m", 1, Some(&id), Some(json!({"n": n, "pad": pad})), None)
                         .await
                         .map(|_| ());
                     (r, next)
@@ -217,29 +202,27 @@ impl Model {
                     } else {
                         ("BACK", "a")
                     };
-                    let r = server
-                        .guard(client.apply_event(
-                            &id,
-                            event,
-                            Some(json!({"n": n, "pad": pad})),
-                            None,
-                            None,
-                        ))
+                    let r = client
+                        .apply_event(&id, event, Some(json!({"n": n, "pad": pad})), None, None)
                         .await
                         .map(|_| ());
                     (r, (to.to_string(), n))
                 }
             };
-            if result.is_err() {
+            if let Err(e) = result {
+                assert_dropped(&e);
                 self.in_flight = Some((id, next));
                 self.failed = true;
                 return;
             }
             self.acked.insert(id, next);
             let compact_now = compact_every > 0 && done % compact_every == compact_every - 1;
-            if compact_now && server.guard(client.compact(true)).await.is_err() {
-                self.failed = true;
-                return;
+            if compact_now {
+                if let Err(e) = client.compact(true).await {
+                    assert_dropped(&e);
+                    self.failed = true;
+                    return;
+                }
             }
         }
     }
@@ -328,7 +311,7 @@ async fn acknowledged_writes_survive_random_kills() {
         // Some writes first, so every round has history to lose whatever
         // the disk speed, then the kill lands at a random moment.
         let warmup = 10 + (next() % 30) as usize;
-        model.run(&server, &client, warmup, 20).await;
+        model.run(&client, warmup, 20).await;
         assert!(
             !model.failed,
             "round {round}: a request failed before the kill"
@@ -336,7 +319,7 @@ async fn acknowledged_writes_survive_random_kills() {
         let delay = Duration::from_millis(next() % 300);
         let killer = server.kill_after(delay);
         // Runs until the kill makes a request fail.
-        model.run(&server, &client, usize::MAX, 20).await;
+        model.run(&client, usize::MAX, 20).await;
         killer.join().unwrap();
         drop(client);
         server.wait_exit();
@@ -369,7 +352,7 @@ async fn crash_at(failpoints: &str) {
 
     let server = Server::start(&data, Some(failpoints)).await;
     let client = server.client().await;
-    model.run(&server, &client, 1000, 20).await;
+    model.run(&client, 1000, 20).await;
     assert!(
         model.failed,
         "{failpoints}: 1000 writes (and COMPACTs) without reaching the fail point"
@@ -389,7 +372,7 @@ async fn crash_at(failpoints: &str) {
         model
             .verify(&client, &format!("{failpoints}, {pass}"))
             .await;
-        model.run(&server, &client, 60, 20).await;
+        model.run(&client, 60, 20).await;
         assert!(!model.failed, "{failpoints}: a request failed {pass}");
     }
 }
