@@ -14,9 +14,9 @@
 use rstmdb_client::{Client, ConnectionConfig};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,15 +32,11 @@ struct Server {
 }
 
 impl Server {
-    /// Starts the server on `data`, with `failpoints` armed if given, and
-    /// waits until it accepts connections.
+    /// Starts the server on `data`, with `failpoints` armed if given, on a
+    /// port the OS picks (read back from its log, so tests running in
+    /// parallel never race for one), and waits until it accepts connections.
     async fn start(data: &Path, failpoints: Option<&str>) -> Server {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let log_start = std::fs::metadata(log_path(data)).map_or(0, |m| m.len()) as usize;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -48,15 +44,16 @@ impl Server {
             .unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rstmdb"));
         cmd.env_remove("RSTMDB_CONFIG")
-            .env("RSTMDB_BIND", addr.to_string())
+            .env("RSTMDB_BIND", "127.0.0.1:0")
             .env("RSTMDB_DATA", data)
             .env("RSTMDB_WAL_SEGMENT_SIZE_MB", "1")
             .env("RSTMDB_FSYNC_POLICY", "every_write")
             .env("RSTMDB_COMPACT_ENABLED", "false")
             .env("RSTMDB_METRICS_ENABLED", "false")
             .env("RSTMDB_AUTH_REQUIRED", "false")
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
+            .env("RUST_LOG", "warn,rstmdb_server::server=info")
+            // tracing writes to stdout, fail-point aborts to stderr.
+            .stdout(log.try_clone().unwrap())
             .stderr(log);
         match failpoints {
             Some(f) => cmd.env("FAILPOINTS", f),
@@ -73,9 +70,11 @@ impl Server {
                     log_tail(&data)
                 );
             }
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                let child = Arc::new(Mutex::new(child));
-                return Server { child, addr, data };
+            if let Some(addr) = listening_on(&data, log_start) {
+                if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                    let child = Arc::new(Mutex::new(child));
+                    return Server { child, addr, data };
+                }
             }
             assert!(
                 Instant::now() < deadline,
@@ -151,6 +150,15 @@ impl Drop for Server {
 
 fn log_path(data: &Path) -> PathBuf {
     data.with_extension("log")
+}
+
+/// The address in the server's "Server listening on <addr>" line, written
+/// after byte `from` of its log.
+fn listening_on(data: &Path, from: usize) -> Option<SocketAddr> {
+    let log = std::fs::read(log_path(data)).ok()?;
+    let log = String::from_utf8_lossy(log.get(from..)?);
+    let rest = log.split("Server listening on ").nth(1)?;
+    rest.split_whitespace().next()?.parse().ok()
 }
 
 fn log_tail(data: &Path) -> String {

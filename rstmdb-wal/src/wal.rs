@@ -292,7 +292,7 @@ impl Wal {
                         "WAL segment {} cannot be read past offset {} but holds {} more \
                          bytes that are not a partial record; refusing to open rather \
                          than discard them. Keep a copy of the WAL directory, then \
-                         inspect it (rstmdb_wal::recovery::verify_wal) before repairing",
+                         restore the data directory from a backup or a replica",
                         segment.path().display(),
                         end,
                         segment.size() - end
@@ -452,7 +452,18 @@ impl Wal {
         let offset = match segment.append(&record) {
             Ok(offset) => offset,
             Err(e @ WalError::WriteFailed { .. }) => return Err(self.latch(e)),
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Nothing of the record is left on disk: hand its sequence
+                // back (unless a later one was already taken), so the WAL
+                // has no gap that would make a replica look too far behind.
+                let _ = self.next_sequence.compare_exchange(
+                    sequence + 1,
+                    sequence,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                return Err(e);
+            }
         };
 
         // Update I/O statistics

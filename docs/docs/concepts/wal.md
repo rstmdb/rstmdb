@@ -280,17 +280,19 @@ rstmdb-cli compact
 Every WAL entry includes a CRC32C checksum of its payload:
 
 - Computed using the Castagnoli polynomial (hardware-accelerated on modern CPUs)
-- Validated during recovery
-- Corrupted entries are detected and can be skipped
+- Validated on every read, including recovery at startup
 
 ### Handling Corruption
 
-During recovery, if a corrupted entry is detected:
+Corruption is not skipped. If recovery finds an entry with a CRC mismatch or
+an invalid header anywhere but in a [torn tail](#partial-writes), the server
+refuses to start, with an error naming the segment and offset. Skipping the
+entry would silently drop a state change that was acknowledged, and replay
+every later one on top of the wrong state.
 
-1. Log a warning with the corrupted offset
-2. Skip the corrupted entry
-3. Continue with next valid entry
-4. Report corruption count at startup
+To recover, keep a copy of the WAL directory, then restore the data
+directory from a [backup](../operations/backup-recovery) or rebuild it
+from a replica.
 
 ### Partial Writes
 

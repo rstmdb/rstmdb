@@ -73,6 +73,34 @@ fn partial_write_does_not_hide_later_acknowledged_entries() {
     scenario.teardown();
 }
 
+/// A write that failed and was cut off leaves nothing on disk, so it must
+/// not use up a sequence number: a gap at the start of the retained WAL
+/// would make a replica that has everything look too far behind.
+#[test]
+fn rolled_back_write_leaves_no_sequence_gap() {
+    let scenario = FailScenario::setup();
+    let dir = tempfile::TempDir::new().unwrap();
+    let wal = Wal::open(config(dir.path())).unwrap();
+    assert_eq!(wal.append(&tick(0)).unwrap().0, 1);
+
+    fail::cfg(failpoint::SEGMENT_WRITE, "1*return(partial)").unwrap();
+    assert!(wal.append(&tick(1)).is_err());
+    fail::remove(failpoint::SEGMENT_WRITE);
+    assert_eq!(wal.append(&tick(2)).unwrap().0, 2);
+    drop(wal);
+
+    let wal = Wal::open(config(dir.path())).unwrap();
+    let sequences: Vec<u64> = wal
+        .read_from(WalOffset::from_u64(0), None)
+        .unwrap()
+        .into_iter()
+        .map(|(seq, _, _)| seq)
+        .collect();
+    assert_eq!(sequences, vec![1, 2]);
+    assert_eq!(wal.append(&tick(3)).unwrap().0, 3);
+    scenario.teardown();
+}
+
 /// After a failed fsync the kernel may already have dropped the dirty
 /// pages, so a later successful fsync proves nothing about them. The WAL
 /// must refuse every later write instead of acknowledging on top of them.
