@@ -405,12 +405,25 @@ impl Connection {
         // Create response channel
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
+        // The read loop marks the connection closed before it fails the
+        // pending requests: if it did so before our insert, nobody will
+        // answer this one.
+        if !self.connected.load(Ordering::SeqCst) {
+            self.pending.lock().await.remove(&id);
+            return Err(ClientError::ConnectionClosed);
+        }
 
         // Send request
-        {
+        let sent = {
             let mut writer_guard = self.writer.lock().await;
-            let writer = writer_guard.as_mut().ok_or(ClientError::NotConnected)?;
-            writer.write_all(&encoded).await.map_err(ClientError::Io)?;
+            match writer_guard.as_mut() {
+                Some(writer) => writer.write_all(&encoded).await.map_err(ClientError::Io),
+                None => Err(ClientError::NotConnected),
+            }
+        };
+        if let Err(e) = sent {
+            self.pending.lock().await.remove(&id);
+            return Err(e);
         }
         tracing::debug!(
             "Request id={} sent ({} bytes), waiting for response...",
@@ -437,7 +450,27 @@ impl Connection {
     }
 
     /// Reads and dispatches responses and stream events (call this in a background task).
+    ///
+    /// Returns when the connection ends (EOF, a read error, or data that is
+    /// not a valid frame). The connection is then marked closed and every
+    /// request still waiting fails at once with [`ClientError::ConnectionClosed`].
     pub async fn read_loop(&self) -> Result<(), ClientError> {
+        let result = self.read_frames().await;
+        self.connected.store(false, Ordering::SeqCst);
+        let mut pending = self.pending.lock().await;
+        if !pending.is_empty() {
+            tracing::debug!(
+                "read_loop: connection ended, failing {} pending requests",
+                pending.len()
+            );
+        }
+        // Dropping the senders wakes each waiting `request` with an error,
+        // which it reports as `ConnectionClosed`.
+        pending.clear();
+        result
+    }
+
+    async fn read_frames(&self) -> Result<(), ClientError> {
         tracing::debug!("read_loop started");
         let buffer_size = self.config.read_buffer_size;
         let mut buf = vec![0u8; buffer_size];
