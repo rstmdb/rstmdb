@@ -485,18 +485,15 @@ impl CommandHandler {
     /// Builds the protocol error for a failed request.
     fn response_error(e: &ServerError) -> ResponseError {
         let mut error = ResponseError::new(e.error_code(), e.to_string());
-        // A detached WAL refuses every write until the server is restarted:
-        // retrying cannot succeed.
-        if matches!(
-            e,
-            ServerError::Wal(rstmdb_wal::WalError::SegmentDetached { .. })
-                | ServerError::Core(rstmdb_core::CoreError::Wal(
-                    rstmdb_wal::WalError::SegmentDetached { .. }
-                ))
-                | ServerError::Storage(rstmdb_storage::StorageError::Wal(
-                    rstmdb_wal::WalError::SegmentDetached { .. }
-                ))
-        ) {
+        // A fail-closed WAL (detached segment, failed write or fsync) refuses
+        // every write until the server is restarted: retrying cannot succeed.
+        let wal = match e {
+            ServerError::Wal(w)
+            | ServerError::Core(rstmdb_core::CoreError::Wal(w))
+            | ServerError::Storage(rstmdb_storage::StorageError::Wal(w)) => Some(w),
+            _ => None,
+        };
+        if wal.is_some_and(|w| w.is_fail_closed()) {
             error.retryable = false;
         }
         if let ServerError::AtomicBatchFailed {

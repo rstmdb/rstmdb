@@ -294,11 +294,38 @@ During recovery, if a corrupted entry is detected:
 
 ### Partial Writes
 
-The WAL handles partial writes (incomplete entries at end of file):
+A crash in the middle of an append can leave part of an entry at the end of
+the newest segment. On startup the server cuts the segment back to the end of
+its last complete entry (logging a warning with the old and new size) before
+it writes again, so new entries never land behind a torn one. Older segments
+were synced whole when they were sealed and are not truncated.
 
-- Detected by incomplete header or mismatched length
-- Truncated to last valid entry
-- No data loss for previously acknowledged writes
+Only what an interrupted append leaves is cut: fewer bytes than an entry
+header, a header whose entry runs past the end of the file, or zeroes up to
+the end (the file grew but its data never reached the disk). If reading stops
+at zeroes that have more data behind them, that is damage, not a torn
+append: the server refuses to start instead of discarding the data, and
+names the segment and offset.
+
+`BACKUP_BEGIN` and `rstmdb backup` open the WAL read-only to read its head,
+and never truncate it, since the server may be in the middle of an append.
+
+The entry that was being written was never acknowledged, so no acknowledged
+write is lost.
+
+### Failed Writes and Fsyncs
+
+If writing an entry fails, the server cuts off whatever part of it reached
+the file and returns the error; the WAL stays writable. If that cleanup also
+fails, or an **fsync** fails, the WAL fails closed like a
+[detached segment](#detached-segment): the write and every later one are
+refused with `WAL_IO_ERROR` (`retryable: false`) until the server is
+restarted. After a failed fsync the kernel may already have dropped the
+unwritten pages, so a later fsync that succeeds would not make them durable.
+
+The write that failed has an unknown outcome, like a request that timed out:
+it may or may not be present after the restart. Every write acknowledged
+before it is durable.
 
 ### Detached Segment
 
@@ -340,6 +367,39 @@ file, and compaction deletes only segments older than the current one.
 
 Cost: one `stat` per append, under the segment lock (about 1.6 µs measured
 on Linux, next to about 1.5 ms for an `every_write` append with fsync).
+
+### Fault-Injection and Crash Tests
+
+The WAL and snapshot store are tested against failing I/O and crashes:
+
+- **Fail points.** With the `failpoints` cargo feature, each file-system step
+  (segment create, write, fsync, directory fsync, tail truncation, compaction
+  unlink, marker rename, and the snapshot store's temp-file write, fsync and
+  rename, and file removal) can be made to fail, write half its data, or
+  abort the process. Without the feature they compile to nothing. The names
+  are in `rstmdb_wal::failpoint` and `rstmdb_storage::failpoint`; a server
+  built with the feature arms them from the `FAILPOINTS` environment
+  variable, e.g.
+  `FAILPOINTS='wal::segment::write=40*off->return(partial-abort)'`.
+- **In-process sweeps** fail each step on its n-th use under a write and
+  compaction load, then reopen and check that every acknowledged entry is
+  there.
+- **Crash tests** run the real server binary, kill it with SIGKILL at random
+  moments or abort it at a chosen step (mid-write, mid-fsync,
+  mid-compaction), restart it, and check through the client that every
+  acknowledged write is present and nothing unacknowledged appeared.
+
+Run them with:
+
+```bash
+cargo test --workspace --all-features
+```
+
+**Limitation:** a killed process loses nothing the kernel already accepted,
+so these tests cover crashes of the server, not of the machine. Power loss
+(unsynced page-cache contents vanishing, writes reordered by the disk) is not
+simulated; the guarantees there rest on the fsync policy above and on the
+storage honouring fsync.
 
 ## Best Practices
 

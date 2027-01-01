@@ -1,13 +1,15 @@
 //! Snapshot storage.
 
 use crate::error::StorageError;
+use crate::failpoint as fp;
 use parking_lot::{Mutex, RwLock};
 use rstmdb_core::instance::InstanceSnapshot;
 use rstmdb_core::{MachineRecord, RecoveryState};
+use rstmdb_wal::failpoint;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 /// Snapshot policy configuration.
@@ -69,6 +71,7 @@ enum MachinesOnDisk {
 
 /// Removes `path`; a missing file is not an error.
 fn remove_if_exists(path: &Path) -> Result<(), StorageError> {
+    failpoint::check(fp::REMOVE)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -85,12 +88,17 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{}.tmp-{}", file_name, uuid::Uuid::new_v4()));
-    {
+    let written = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+        failpoint::write_all(fp::ATOMIC_WRITE, &mut file, data)?;
+        failpoint::check(fp::ATOMIC_SYNC)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = failpoint::check(fp::ATOMIC_RENAME).and_then(|()| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }

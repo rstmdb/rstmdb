@@ -55,6 +55,14 @@ cargo test -p rstmdb-wal test_recovery
 
 # Run tests with output
 cargo test --workspace -- --nocapture
+
+# Fault-injection and crash tests (need the `failpoints` feature, which
+# --all-features includes; see docs/docs/concepts/wal.md)
+cargo test --features failpoints --test crash
+cargo test -p rstmdb-wal --features failpoints --test failpoints
+cargo test -p rstmdb-server --features failpoints --test fault_injection
+# Rerun a random-kill run with the kill delays of the seed it printed
+CRASH_SEED=<seed> cargo test --test crash acknowledged_writes_survive_random_kills
 ```
 
 ### Building Documentation
