@@ -9,6 +9,7 @@
 //! - Idempotency index
 
 pub mod error;
+pub mod failpoint;
 pub mod index;
 pub mod snapshot;
 pub mod store;

@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["storage", "persistence", "snapshots", "rstmdb"]
 categories = ["database"]
 
+[features]
+# I/O fail points for fault-injection tests; see `rstmdb_storage::failpoint`.
+failpoints = ["rstmdb-wal/failpoints"]
+
 [dependencies]
 rstmdb-wal.workspace = true
 rstmdb-core.workspace = true

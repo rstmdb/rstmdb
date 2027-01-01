@@ -40,6 +40,16 @@ assets = [
 [package.metadata.generate-rpm.requires]
 # No runtime dependencies
 
+[features]
+# Builds the server with I/O fail points, armed from the FAILPOINTS
+# environment variable (see `rstmdb_wal::failpoint`). For crash tests only.
+failpoints = [
+    "dep:fail",
+    "rstmdb-wal/failpoints",
+    "rstmdb-storage/failpoints",
+    "rstmdb-server/failpoints",
+]
+
 [dependencies]
 rstmdb-core.workspace = true
 rstmdb-server.workspace = true
@@ -52,6 +62,11 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
+fail = { workspace = true, optional = true }
+
+[dev-dependencies]
+rstmdb-client.workspace = true
+tempfile.workspace = true
 
 [workspace]
 resolver = "2"
@@ -89,6 +104,7 @@ tokio = { version = "1.53.3", features = ["full"] }
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+fail = "0.5"
 serde_norway = "0.9.42"
 
 # Error handling

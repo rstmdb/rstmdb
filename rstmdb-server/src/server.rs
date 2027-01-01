@@ -307,9 +307,10 @@ impl Server {
         } else {
             "plain"
         };
+        // The bound address, so a `:0` port shows the one the OS chose.
         tracing::info!(
             "Server listening on {} ({})",
-            self.config.bind_addr,
+            listener.local_addr().unwrap_or(self.config.bind_addr),
             tls_mode
         );
 

@@ -55,7 +55,9 @@ pub(crate) fn store(dir: &Path, value: u64) -> std::io::Result<()> {
         file.write_all(&data)?;
         file.sync_all()?;
     }
-    if let Err(e) = fs::rename(&tmp, &path) {
+    if let Err(e) = crate::failpoint::check(crate::failpoint::MARKER_RENAME)
+        .and_then(|()| fs::rename(&tmp, &path))
+    {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }

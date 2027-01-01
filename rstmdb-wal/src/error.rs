@@ -44,6 +44,17 @@ pub enum WalError {
     )]
     SegmentDetached { path: String, reason: String },
 
+    /// A write or fsync of the open segment failed in a way that leaves its
+    /// on-disk state unknown (after a failed fsync the kernel may already
+    /// have dropped the dirty pages). Sticky until the WAL is reopened. The
+    /// outcome of the write that failed is unknown: it may or may not be
+    /// present after a restart.
+    #[error(
+        "WAL segment {path} could not be written safely ({reason}); \
+         writes are refused until the server is restarted"
+    )]
+    WriteFailed { path: String, reason: String },
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -52,5 +63,14 @@ impl WalError {
     /// Returns whether this error is retryable.
     pub fn is_retryable(&self) -> bool {
         matches!(self, WalError::Io(_))
+    }
+
+    /// Whether the WAL has latched into refusing every write until restart
+    /// ([`WalError::SegmentDetached`] or [`WalError::WriteFailed`]).
+    pub fn is_fail_closed(&self) -> bool {
+        matches!(
+            self,
+            WalError::SegmentDetached { .. } | WalError::WriteFailed { .. }
+        )
     }
 }

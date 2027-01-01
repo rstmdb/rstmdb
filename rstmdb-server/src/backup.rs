@@ -71,7 +71,8 @@ impl From<std::io::Error> for BackupOpError {
 pub fn backup_head(data_dir: &Path) -> (u64, u64) {
     use rstmdb_wal::{FsyncPolicy, Wal, WalConfig};
     let wal_dir = data_dir.join("wal");
-    match Wal::open(WalConfig::new(&wal_dir).with_fsync_policy(FsyncPolicy::Never)) {
+    // Read-only: the server may be mid-append on these files.
+    match Wal::open_read_only(WalConfig::new(&wal_dir).with_fsync_policy(FsyncPolicy::Never)) {
         Ok(wal) => {
             let seq = wal.next_sequence().saturating_sub(1);
             // `stats().bytes_written` is a per-instance write counter (zero on
@@ -416,6 +417,32 @@ mod tests {
         let (offset, seq) = backup_head(dir.path());
         assert!(seq >= 1, "expected sequence >= 1, got {seq}");
         assert!(offset > 0, "expected non-zero offset, got {offset}");
+    }
+
+    /// BACKUP_BEGIN reads the head of the live WAL while the server may be in
+    /// the middle of an append. It must not cut the segment back to its last
+    /// complete record: the server's write would continue past a hole and be
+    /// unreadable after a restart, though acknowledged.
+    #[test]
+    fn backup_head_does_not_modify_a_live_segment() {
+        let dir = seed_data_dir();
+        let segment = std::fs::read_dir(dir.path().join("wal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "wal"))
+            .max()
+            .unwrap();
+        // An append in flight: the first bytes of a record.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"WLOG\x01\x00\x00\x00\x00\x00\x10\x00").unwrap();
+        drop(f);
+        let before = std::fs::metadata(&segment).unwrap().len();
+
+        backup_head(dir.path());
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), before);
     }
 
     #[test]

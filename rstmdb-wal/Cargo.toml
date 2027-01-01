@@ -14,6 +14,10 @@ categories = ["database"]
 # (e.g. non-monotonic sequence/offset ordering) in deterministic tests. Never
 # enabled in production builds — carries zero cost when off.
 test-hooks = []
+# Compiles in the I/O fail points (see `failpoint`) so tests can inject write,
+# fsync and rename errors, partial writes, and process aborts. Off in
+# production builds, where the fail points compile to nothing.
+failpoints = ["fail/failpoints"]
 
 [dependencies]
 thiserror.workspace = true
@@ -23,6 +27,7 @@ parking_lot.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+fail.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
