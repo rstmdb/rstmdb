@@ -109,8 +109,10 @@ struct HeldRecord {
     /// entry as first received. Compared byte-for-byte against `to_vec` of the
     /// resent entry, which parses from the same wire bytes. Comparing parsed
     /// values instead would put the held side through one extra text
-    /// round-trip, and serde_json (without `float_roundtrip`) can change a
-    /// float on re-parse: a false mismatch would halt a healthy replica.
+    /// round-trip. The workspace enables serde_json's `float_roundtrip`, so
+    /// that round-trip is exact today, but the byte comparison does not depend
+    /// on it: a parser that changed a float would otherwise halt a healthy
+    /// replica.
     payload: Vec<u8>,
 }
 
@@ -1312,15 +1314,13 @@ mod tests {
         assert_eq!(c.last_applied_primary_offset(), entries[3].0);
     }
 
-    /// Floats whose value changes across one extra JSON text round-trip
-    /// (serde_json without `float_roundtrip` parses inexactly). The held
-    /// record was re-read from the replica's WAL (one more round-trip than
-    /// the resent entry), so comparing parsed values would falsely mismatch
-    /// and halt a healthy replica on every restart.
+    /// A float that serde_json without `float_roundtrip` parsed inexactly, so
+    /// it changed on every JSON text round-trip. The held record is re-read
+    /// from the replica's WAL (one more round-trip than the resent entry); a
+    /// replica restart with such values in flight must neither halt nor
+    /// change them.
     #[test]
-    fn float_that_drifts_on_reparse_does_not_halt() {
-        // Drifts on every round-trip (1.0715660391465826e-75 settles before the
-        // replica sees it, after the primary WAL and the wire).
+    fn float_that_drifted_on_reparse_does_not_halt() {
         let x = 7.296_267_179_458_751e-246_f64;
         let pdir = TempDir::new().unwrap();
         let primary = StateMachineEngine::new(
@@ -1350,14 +1350,19 @@ mod tests {
                 (off.as_u64(), serde_json::from_slice(&wire).unwrap())
             })
             .collect();
-        // Precondition: one extra text round-trip changes this entry's value.
+        // With `float_roundtrip`, the primary WAL and the wire keep the value
+        // exact, and one more text round-trip does not change it.
         let reparsed: WalEntry =
             serde_json::from_slice(&serde_json::to_vec(&entries[1].1).unwrap()).unwrap();
-        assert_ne!(
+        assert_eq!(
             serde_json::to_value(&entries[1].1).unwrap(),
             serde_json::to_value(&reparsed).unwrap(),
-            "test value must drift across a JSON round-trip"
+            "a JSON round-trip changed a float: is serde_json's float_roundtrip enabled?"
         );
+        let WalEntry::CreateInstance { initial_ctx, .. } = &entries[1].1 else {
+            panic!("expected CreateInstance, got {:?}", entries[1].1);
+        };
+        assert_eq!(initial_ctx["x"].as_f64(), Some(x));
 
         let dir = TempDir::new().unwrap();
         {

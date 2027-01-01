@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1c1b11c8c85d98d0c91fab7db51d2c524059901d02f8ab60d4ad9dc0e346c83b # shrinks to entries = [CreateInstance { instance_id: "0", machine: "m", version: 1, initial_state: "a", initial_ctx: Object {"a": Array [Array [Number(7.843103089370953e-178)]]}, idempotency_key: None }]

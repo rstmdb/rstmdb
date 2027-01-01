@@ -1,0 +1,61 @@
+[package]
+name = "rstmdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+serde_json = "1"
+tempfile = "3"
+rstmdb-protocol = { path = "../rstmdb-protocol" }
+rstmdb-core = { path = "../rstmdb-core" }
+rstmdb-wal = { path = "../rstmdb-wal" }
+rstmdb-server = { path = "../rstmdb-server" }
+
+# Not part of the main workspace: cargo-fuzz builds with nightly and
+# sanitizer flags.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_decode"
+path = "fuzz_targets/request_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guard_parse_eval"
+path = "fuzz_targets/guard_parse_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_record_decode"
+path = "fuzz_targets/wal_record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command_handler"
+path = "fuzz_targets/command_handler.rs"
+test = false
+doc = false
+bench = false
