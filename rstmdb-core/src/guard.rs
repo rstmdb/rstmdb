@@ -458,7 +458,11 @@ impl<'a> Parser<'a> {
 
         // Number
         let num = self.parse_number()?;
-        Ok(Value::Number(serde_json::Number::from_f64(num).unwrap()))
+        serde_json::Number::from_f64(num)
+            .map(Value::Number)
+            .ok_or_else(|| CoreError::InvalidGuard {
+                reason: format!("number out of range: {num}"),
+            })
     }
 
     fn parse_string_value(&mut self) -> Result<Value, CoreError> {
@@ -535,9 +539,18 @@ impl<'a> Parser<'a> {
         }
 
         let num_str = self.slice(start..self.pos)?;
-        num_str.parse::<f64>().map_err(|_| CoreError::InvalidGuard {
-            reason: format!("invalid number: '{}'", num_str),
-        })
+        let num = num_str
+            .parse::<f64>()
+            .map_err(|_| CoreError::InvalidGuard {
+                reason: format!("invalid number: '{}'", num_str),
+            })?;
+        // Too large for an f64 parses to infinity, which no JSON number holds.
+        if !num.is_finite() {
+            return Err(CoreError::InvalidGuard {
+                reason: format!("number out of range: '{}'", num_str),
+            });
+        }
+        Ok(num)
     }
 
     fn skip_whitespace(&mut self) {
@@ -928,6 +941,28 @@ mod tests {
     fn test_parse_unterminated_string() {
         let result = GuardExpr::parse("ctx.name == \"unclosed");
         assert!(result.is_err());
+    }
+
+    /// A literal too large for an f64 parses to infinity, which a JSON
+    /// number cannot hold: it must be rejected, not panic (found by the
+    /// `guard_parse_eval` fuzz target).
+    #[test]
+    fn test_parse_number_out_of_range_is_invalid() {
+        let huge = format!("1{}", "0".repeat(400));
+        for guard in [
+            format!("ctx.value == {huge}"),
+            format!("ctx.value > -{huge}"),
+            format!("ctx.a && ctx.value <= {huge}.5"),
+        ] {
+            for mode in [GuardParseMode::Strict, GuardParseMode::Legacy] {
+                match GuardExpr::parse_with_mode(&guard, mode) {
+                    Err(CoreError::InvalidGuard { reason }) => {
+                        assert!(reason.contains("out of range"), "{reason}")
+                    }
+                    other => panic!("{mode:?}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
