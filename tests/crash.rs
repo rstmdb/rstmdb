@@ -151,9 +151,14 @@ fn log_tail(data: &Path) -> String {
 
 /// A request fails here only because the server died: the client must
 /// report the dropped connection at once, not wait for its timeout.
+/// `NotConnected` is the same report when the client noticed the close
+/// between two requests, before this one was sent.
 fn assert_dropped(e: &ClientError) {
     assert!(
-        matches!(e, ClientError::ConnectionClosed | ClientError::Io(_)),
+        matches!(
+            e,
+            ClientError::ConnectionClosed | ClientError::NotConnected | ClientError::Io(_)
+        ),
         "request failed with {e:?}, not a dropped connection"
     );
 }
