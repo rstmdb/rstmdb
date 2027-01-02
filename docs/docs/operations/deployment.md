@@ -19,16 +19,82 @@ Guide for deploying rstmdb in various environments.
 
 ### Memory Sizing
 
-rstmdb stores all instances in memory. Estimate requirements:
+rstmdb keeps all state in memory: every instance (including deleted ones
+until their tombstone is purged), every cached idempotency result, and every
+machine definition. Events do not add memory: an event updates its instance
+in place, and history lives in the WAL on disk.
+
+Measured heap cost of each item (64-bit, from
+`cargo test -p rstmdb-core --test memory_footprint -- --nocapture`, which also
+fails in CI if a figure grows well past these):
+
+| Item | Heap bytes |
+|---|---:|
+| Instance, empty ctx (`{}`) | 440 |
+| Instance, ctx of 11 short fields (314 B as JSON) | 1,320 |
+| Instance, ctx of 21 fields (1.1 KB as JSON) | 4,030 |
+| Instance, ctx with one 4 KB string (4.1 KB as JSON) | 5,180 |
+| Idempotency record, empty ctx | 390 |
+| Idempotency record, ctx of 11 short fields | 1,270 |
+| Event without an idempotency key | 0 |
+| Machine definition (5 states, 6 transitions) | 3,000 |
+
+How to read it:
+
+- **Context.** In memory a ctx takes between about 1× (a few long strings)
+  and 3× (many short fields) its JSON size. Objects grow in steps: each
+  block of 11 fields is one node, so going from 11 to 12 fields costs about
+  a kilobyte.
+- **Idempotency records** each hold a copy of the instance's ctx at the
+  time of the request, so they cost about as much as the instance.
+  `storage.max_idempotency_keys_per_instance` (default 1000) caps them per
+  instance: an instance that receives keyed events all the time settles at
+  up to 1000 copies of its ctx (about 1.3 MB for the 11-field ctx above).
+  Lower the limit to the retry window you need, if clients send a key with
+  every event.
+- **Deleted instances** keep all of their memory, idempotency records
+  included, until the tombstone sweep purges them
+  (`storage.tombstone_retention_secs`).
+- **Resident memory** is higher than heap: allocator overhead and
+  fragmentation add roughly 30% (200,000 instances with empty ctx: 88 MB of
+  heap, 111 MB RSS), plus a few MB for the idle server.
+
+Estimate:
 
 ```
-Memory ≈ (instance_count × avg_context_size) + overhead
+RSS ≈ 1.3 × ( instances × instance_cost
+            + keyed_events_kept × record_cost
+            + machine_versions × 3 KB )
 ```
 
-Example:
-- 100,000 instances
-- Average context size: 1 KB
-- Memory: ~100 MB for instances + ~200 MB overhead = 300 MB
+Examples, with the 11-field ctx above:
+
+| Instances | Idempotency keys kept per instance | Approx. RSS |
+|---:|---:|---:|
+| 100,000 | 0 | 170 MB |
+| 1,000,000 | 0 | 1.7 GB |
+| 1,000,000 | 10 | 18 GB |
+| 100,000 | 1000 (default, all used) | 165 GB |
+
+The last row is the case to avoid: with keyed writes, the idempotency limit,
+not the instance count, decides the memory.
+
+#### When memory runs out
+
+There is no admission limit: the server accepts instances and keys until the
+operating system refuses memory, and then it is killed (on Linux, by the OOM
+killer). Acknowledged writes are safe in the WAL, but recovery rebuilds the
+same state in memory, so the server cannot restart on the same machine until
+it has more memory. Recovery itself adds little on top of that state: it
+reads the WAL one segment at a time, however long the WAL is. A lower `max_idempotency_keys_per_instance` shrinks the
+idempotency cache once the server is up, but recovery loads the kept keys
+first.
+
+Watch it before it happens:
+
+- `process_resident_memory_bytes` (Linux) against the memory limit of the
+  host or container; alert at about 70%;
+- `rstmdb_instances_total` and `rstmdb_tombstones` for growth.
 
 ## Installation Methods
 
@@ -334,13 +400,14 @@ sudo ufw status
 
 ### High Memory Usage
 
-```bash
-# Check instance count
-rstmdb-cli info | grep instances
+Memory follows instances, tombstones and cached idempotency results (see
+[Memory Sizing](#memory-sizing)). Compaction frees disk, not memory.
 
-# Trigger compaction
-rstmdb-cli compact
-```
+- Check `rstmdb_instances_total` and `rstmdb_tombstones`.
+- If clients send an idempotency key with every event, lower
+  `storage.max_idempotency_keys_per_instance`.
+- If deleted instances pile up, set or shorten
+  `storage.tombstone_retention_secs`.
 
 ### Slow Performance
 
