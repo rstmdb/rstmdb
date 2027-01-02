@@ -370,6 +370,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref mgr) = _replication_manager {
         compaction_manager.set_replica_floor(mgr.compaction_floor_source());
     }
+    // Replica: never compact the local records its stored replication
+    // cursor resumes from.
+    if config.replication.is_replica() {
+        let wal_dir = engine.wal().dir().to_path_buf();
+        compaction_manager.set_cursor_floor(std::sync::Arc::new(move || {
+            rstmdb_server::replication::cursor_compaction_floor(&wal_dir)
+        }));
+    }
 
     // Clear any staging dir orphaned by a previous crash.
     rstmdb_server::BackupRegistry::clean_staging_dir(&config.storage.data_dir);
@@ -386,16 +394,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Replicas should not run compaction — it's a write operation that produces
-    // snapshot files and could interact with WAL replay on restart. Compaction
-    // is the primary's responsibility; replicas can reset or be rebuilt if disk
-    // usage becomes a concern.
-    let compaction_enabled = !config.replication.is_replica();
-
-    // Log compaction config
-    if !compaction_enabled {
-        tracing::info!("  Auto-compaction: disabled (replica mode)");
-    } else if config.compaction.is_disabled() {
+    // Every node compacts its own WAL. A replica's snapshots record offsets
+    // in its own WAL (its instances carry the primary's in memory), so its
+    // recovery and a promotion work from them like a primary's (#58).
+    if config.compaction.is_disabled() {
         tracing::info!("  Auto-compaction: disabled");
     } else {
         tracing::info!(
@@ -405,23 +407,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Spawn compaction manager (primary/standalone only)
-    let compaction_handle = if compaction_enabled {
+    let compaction_handle = {
         let cm = compaction_manager.clone();
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             cm.run().await;
-        }))
-    } else {
-        None
+        })
     };
 
-    // Tombstone retention sweep runs on every node. Replicas only purge
-    // memory: snapshot files are the primary's, as with compaction.
+    // Tombstone retention sweep runs on every node, on memory and the
+    // node's own snapshot files: a snapshot left for an id purged from
+    // memory would hold compaction back at its offset.
     let retention_secs = config.storage.effective_tombstone_retention_secs();
-    let mut sweeper = rstmdb_server::TombstoneSweeper::new(engine.clone(), retention_secs);
-    if !config.replication.is_replica() {
-        sweeper = sweeper.with_snapshot_store(sweeper_store, compaction_gate.clone());
-    }
+    let mut sweeper = rstmdb_server::TombstoneSweeper::new(engine.clone(), retention_secs)
+        .with_snapshot_store(sweeper_store, compaction_gate.clone());
     if let Some(ref m) = metrics {
         sweeper = sweeper.with_metrics(m.clone());
     }
@@ -523,10 +521,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Run server (blocks until shutdown)
     server.run().await?;
 
-    // Wait for compaction manager to stop (if it was spawned)
-    if let Some(handle) = compaction_handle {
-        let _ = handle.await;
-    }
+    // Wait for compaction manager to stop
+    let _ = compaction_handle.await;
 
     // Wait for metrics server to stop
     if let Some(handle) = metrics_handle {

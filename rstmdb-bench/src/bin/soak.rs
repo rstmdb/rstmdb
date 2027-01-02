@@ -727,10 +727,11 @@ async fn main() {
 
     // Growth checks.
     type Metric = fn(&Sample) -> Option<u64>;
-    let growth: [(&str, Metric); 3] = [
+    let growth: [(&str, Metric); 4] = [
         ("primary RSS", |s| s.primary_rss),
         ("replica RSS", |s| s.replica_rss),
         ("primary disk", |s| Some(s.primary_disk)),
+        ("replica disk", |s| Some(s.replica_disk)),
     ];
     let mut report = Vec::new();
     for (what, f) in growth {
@@ -750,7 +751,6 @@ async fn main() {
             }
         }
     }
-    let replica_disk = thirds(&samples, |s| Some(s.replica_disk));
 
     let total_ops = shared.stats.ops.load(Ordering::Relaxed);
     let live = model.values().filter(|s| s.acked.is_some()).count();
@@ -769,13 +769,6 @@ async fn main() {
     println!("- instances at the end: {live} live of {} ids", model.len());
     for r in &report {
         println!("- {r} (high-water, middle third -> last third)");
-    }
-    if let Some((mid, last)) = replica_disk {
-        println!(
-            "- replica disk: {:.1} MB -> {:.1} MB (replicas do not compact their WAL)",
-            mb(mid),
-            mb(last)
-        );
     }
     if failures.is_empty() {
         println!("- result: PASS");

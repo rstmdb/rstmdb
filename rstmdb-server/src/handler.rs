@@ -1280,9 +1280,9 @@ impl CommandHandler {
 
     fn handle_snapshot_instance(&self, params: &Value) -> Result<Value, ServerError> {
         // Not a WAL write (so not in `is_write_operation`, which also drives the
-        // sync-replication wait), but replicas must not persist snapshots: their
-        // instance offsets are the primary's, and recovery after promotion would
-        // compare them against the local WAL.
+        // sync-replication wait), but a replica is read-only to clients: its
+        // own automatic compaction writes its snapshots, bounded by its
+        // replication cursor.
         if self.read_only {
             return Err(ServerError::ReadOnlyMode);
         }
@@ -3491,8 +3491,8 @@ mod tests {
         assert_eq!(response.error.unwrap().code, ErrorCode::ReadOnlyMode);
     }
 
-    /// A replica's instance offsets are the primary's, not its local WAL's, so a
-    /// snapshot persisted there would mislead recovery after promotion.
+    /// A replica is read-only to clients: only its automatic compaction
+    /// writes its snapshots.
     #[test]
     fn test_read_only_rejects_snapshot_instance() {
         let dir = TempDir::new().unwrap();

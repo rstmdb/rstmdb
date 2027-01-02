@@ -10,7 +10,7 @@ pub mod manager;
 pub mod protocol;
 pub mod replica_client;
 
-pub use cursor::ReplicationCursor;
+pub use cursor::{cursor_compaction_floor, ReplicationCursor};
 pub use manager::ReplicationManager;
 pub use protocol::{
     ReplicationMessage, SYNC_CODE_CURSOR_AHEAD_OF_PRIMARY, SYNC_CODE_OFFSET_TOO_OLD,
