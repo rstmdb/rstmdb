@@ -457,6 +457,11 @@ impl<'a> Parser<'a> {
         }
 
         // Number
+        // A literal too large for an f64 parses to infinity, which no JSON
+        // number holds. Only `==`/`!=` literals become JSON values, and
+        // PUT_MACHINE panicked on them, so no stored guard has one. Ordering
+        // comparisons keep the f64 (infinity included): they always accepted
+        // it, and stored definitions may rely on that.
         let num = self.parse_number()?;
         serde_json::Number::from_f64(num)
             .map(Value::Number)
@@ -539,18 +544,9 @@ impl<'a> Parser<'a> {
         }
 
         let num_str = self.slice(start..self.pos)?;
-        let num = num_str
-            .parse::<f64>()
-            .map_err(|_| CoreError::InvalidGuard {
-                reason: format!("invalid number: '{}'", num_str),
-            })?;
-        // Too large for an f64 parses to infinity, which no JSON number holds.
-        if !num.is_finite() {
-            return Err(CoreError::InvalidGuard {
-                reason: format!("number out of range: '{}'", num_str),
-            });
-        }
-        Ok(num)
+        num_str.parse::<f64>().map_err(|_| CoreError::InvalidGuard {
+            reason: format!("invalid number: '{}'", num_str),
+        })
     }
 
     fn skip_whitespace(&mut self) {
@@ -943,25 +939,39 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A literal too large for an f64 parses to infinity, which a JSON
-    /// number cannot hold: it must be rejected, not panic (found by the
-    /// `guard_parse_eval` fuzz target).
+    /// A literal too large for an f64 parses to infinity. As an `==`/`!=`
+    /// value it cannot become a JSON number: rejected, not a panic (found by
+    /// the `guard_parse_eval` fuzz target).
     #[test]
-    fn test_parse_number_out_of_range_is_invalid() {
+    fn test_equality_with_out_of_range_number_is_invalid() {
         let huge = format!("1{}", "0".repeat(400));
         for guard in [
             format!("ctx.value == {huge}"),
-            format!("ctx.value > -{huge}"),
-            format!("ctx.a && ctx.value <= {huge}.5"),
+            format!("ctx.value != -{huge}"),
+            format!("ctx.a && ctx.value == {huge}.5"),
         ] {
             for mode in [GuardParseMode::Strict, GuardParseMode::Legacy] {
                 match GuardExpr::parse_with_mode(&guard, mode) {
                     Err(CoreError::InvalidGuard { reason }) => {
                         assert!(reason.contains("out of range"), "{reason}")
                     }
-                    other => panic!("{mode:?}: {other:?}"),
+                    other => panic!("{mode:?} {guard}: {other:?}"),
                 }
             }
+        }
+    }
+
+    /// Ordering comparisons always accepted such a literal (as infinity), so
+    /// stored definitions may hold one: they must still load.
+    #[test]
+    fn test_ordering_with_out_of_range_number_still_parses() {
+        let huge = format!("1{}", "0".repeat(400));
+        for mode in [GuardParseMode::Strict, GuardParseMode::Legacy] {
+            let below = GuardExpr::parse_with_mode(&format!("ctx.value < {huge}"), mode).unwrap();
+            let above = GuardExpr::parse_with_mode(&format!("ctx.value > -{huge}"), mode).unwrap();
+            let ctx = json!({"value": 1e300});
+            assert!(GuardEvaluator::evaluate(&below, &ctx), "{mode:?}");
+            assert!(GuardEvaluator::evaluate(&above, &ctx), "{mode:?}");
         }
     }
 
