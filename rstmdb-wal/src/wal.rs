@@ -156,6 +156,13 @@ pub struct Wal {
     /// a second handle to the segment it last synced (see
     /// [`Self::wait_durable`]). Taken before `current_segment`, never after.
     group_sync: Mutex<Option<(SegmentId, std::fs::File)>>,
+    /// Held across every segment fsync and what its result decides
+    /// (latching the WAL, or advancing `synced_through`). The group fsync
+    /// runs on a second handle to the same open file, which shares its
+    /// writeback error: if two fsyncs overlapped, one could return Ok after
+    /// the other got the error, before it was latched. Innermost: nothing
+    /// else is locked while it is held.
+    fsync_lock: Mutex<()>,
     /// Is the WAL closed?
     closed: AtomicBool,
     /// Set once the WAL must refuse writes until restart: the open segment
@@ -235,6 +242,7 @@ impl Wal {
             appended: AtomicU64::new(0),
             synced_through: AtomicU64::new(0),
             group_sync: Mutex::new(None),
+            fsync_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             detached: std::sync::OnceLock::new(),
             compacted_through: Mutex::new(crate::marker::load(&config.dir)),
@@ -562,19 +570,35 @@ impl Wal {
                 return Ok(());
             };
             if handle.as_ref().map(|(id, _)| *id) != Some(segment.id()) {
-                *handle = Some((segment.id(), segment.sync_handle()?));
+                // The records are written but cannot be synced: they may
+                // still reach disk (and replicas) though their writers get
+                // an error, so fail closed like a failed fsync.
+                let cloned = segment.sync_handle().map_err(|e| {
+                    self.latch(WalError::WriteFailed {
+                        path: segment.path().display().to_string(),
+                        reason: format!("cannot open the segment for fsync: {e}"),
+                    })
+                })?;
+                *handle = Some((segment.id(), cloned));
             }
             (target, segment.id(), segment.path().to_path_buf())
         };
         let (_, file) = handle.as_ref().expect("set above");
-        if let Err(e) = crate::segment::sync_file(file) {
-            return Err(self.latch(WalError::WriteFailed {
-                path: path.display().to_string(),
-                reason: format!("fsync failed: {e}"),
-            }));
+        {
+            let _fsync = self.fsync_lock.lock();
+            // Another fsync of this file may have failed meanwhile.
+            if let Some(err) = self.detached_error() {
+                return Err(err);
+            }
+            if let Err(e) = crate::segment::sync_file(file) {
+                return Err(self.latch(WalError::WriteFailed {
+                    path: path.display().to_string(),
+                    reason: format!("fsync failed: {e}"),
+                }));
+            }
+            self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+            self.synced_through.fetch_max(target, Ordering::Release);
         }
-        self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
-        self.synced_through.fetch_max(target, Ordering::Release);
         // Nothing written since: let rotation and `sync()` skip an fsync.
         let mut current = self.current_segment.lock();
         if let Some(segment) = current.as_mut() {
@@ -589,9 +613,9 @@ impl Wal {
     /// may already have dropped the dirty pages, so a later fsync that
     /// succeeds would not make them durable.
     fn sync_segment(&self, segment: &mut Segment) -> Result<(), WalError> {
-        // Checked under the segment lock the caller holds: a `sync()` that
-        // waited for the lock while an append's fsync failed must not retry
-        // the fsync and report success.
+        let _fsync = self.fsync_lock.lock();
+        // Checked under the fsync lock: a `sync()` that waited while another
+        // fsync failed must not retry the fsync and report success.
         if let Some(err) = self.detached_error() {
             return Err(err);
         }
