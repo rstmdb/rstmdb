@@ -276,7 +276,7 @@ storage:
 ```
 
 **Durability:** No data loss on crash
-**Performance:** Slowest
+**Performance:** Slowest; concurrent writes share fsyncs (group commit)
 
 ### every_n
 

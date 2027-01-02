@@ -32,8 +32,9 @@ only):
 
 | fsync_policy | connections | ops/s | p50 ms | p99 ms | p99.9 ms |
 |---|---:|---:|---:|---:|---:|
-| every_write | 1 | 529 | 1.40 | 5.67 | 20.31 |
-| every_write | 32 | 649 | 47.52 | 91.71 | 103.72 |
+| every_write | 1 | 1,433 | 0.63 | 1.61 | 4.84 |
+| every_write | 8 | 3,366 | 2.02 | 7.62 | — |
+| every_write | 32 | 3,178 | 8.92 | 39.51 | — |
 | every_n:100 | 1 | 17,876 | 0.01 | 1.50 | 5.34 |
 | every_n:100 | 32 | 22,010 | 0.46 | 6.27 | 27.16 |
 | every_ms:10 | 1 | 75,301 | 0.01 | 0.03 | 0.07 |
@@ -41,12 +42,18 @@ only):
 | never | 1 | 76,795 | 0.01 | 0.03 | 0.07 |
 | never | 32 | 93,897 | 0.30 | 0.88 | 1.49 |
 
-Under `every_write`, writes from different connections do not share an
-fsync: each waits for its own, one after another, so more connections add
-latency, not throughput. If you need every acknowledged write on disk at
-high concurrency, measure on your own disk before relying on it; otherwise
-`every_ms` bounds the loss window to a few milliseconds at close to
-`never`'s throughput (see [Fsync Policies](../concepts/wal.md#fsync-policies)).
+The `every_write` rows with 8 and 32 connections are medians of three runs;
+the virtual disk's fsync time varies a lot between runs.
+
+Under `every_write`, writes from different connections share fsyncs
+(group commit): a write waits for the first fsync that starts after its
+record is written, and one fsync covers every record written by then. One
+connection still pays a full fsync per write, but concurrent writers add
+throughput instead of queueing. On macOS, where an fsync is a full flush
+of the drive cache (about 5 ms on an internal SSD), the same tool gives
+215, 785 and 1,814 writes/s at 1, 8 and 32 connections. `every_ms` bounds
+the loss window to a few milliseconds at close to `never`'s throughput
+(see [Fsync Policies](../concepts/wal.md#fsync-policies)).
 
 The `Performance` workflow runs the baseline on every release tag and by
 hand (`workflow_dispatch`), on GitHub's `ubuntu-latest` runners; results are

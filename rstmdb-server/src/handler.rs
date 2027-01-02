@@ -353,6 +353,19 @@ impl CommandHandler {
         }
     }
 
+    /// Runs a write request. Under `every_write` a write waits for an
+    /// fsync, so it runs off the async runtime: the other requests keep
+    /// their workers, and the writers that share one group fsync are not
+    /// capped at the worker count (#59). Other policies rarely wait, and
+    /// leaving the worker costs more than it saves there.
+    fn write<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.engine.wal().fsync_policy() == rstmdb_wal::FsyncPolicy::EveryWrite {
+            crate::blocking::off_runtime(f)
+        } else {
+            f()
+        }
+    }
+
     /// Returns whether an operation is a write (mutating) operation.
     pub fn is_write_operation(op: &Operation) -> bool {
         matches!(
@@ -441,15 +454,19 @@ impl CommandHandler {
             Operation::Bye => self.handle_bye(session),
             Operation::Info => self.handle_info(),
             Operation::ReplicationStatus => self.handle_replication_status(),
-            Operation::PutMachine => self.handle_put_machine(&request.params),
+            Operation::PutMachine => self.write(|| self.handle_put_machine(&request.params)),
             Operation::GetMachine => self.handle_get_machine(&request.params),
             Operation::ListMachines => self.handle_list_machines(&request.params),
-            Operation::CreateInstance => self.handle_create_instance(&request.params),
+            Operation::CreateInstance => {
+                self.write(|| self.handle_create_instance(&request.params))
+            }
             Operation::GetInstance => self.handle_get_instance(&request.params),
             Operation::ListInstances => self.handle_list_instances(&request.params),
-            Operation::DeleteInstance => self.handle_delete_instance(&request.params),
-            Operation::ApplyEvent => self.handle_apply_event(&request.params),
-            Operation::Batch => self.handle_batch(session, &request.params),
+            Operation::DeleteInstance => {
+                self.write(|| self.handle_delete_instance(&request.params))
+            }
+            Operation::ApplyEvent => self.write(|| self.handle_apply_event(&request.params)),
+            Operation::Batch => self.write(|| self.handle_batch(session, &request.params)),
             Operation::SnapshotInstance => {
                 crate::blocking::off_runtime(|| self.handle_snapshot_instance(&request.params))
             }

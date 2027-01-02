@@ -278,3 +278,48 @@ fn acknowledged_entries_survive_any_single_failure() {
     }
     scenario.teardown();
 }
+
+/// Under `every_write`, writers waiting on a group fsync that fails must
+/// not be acknowledged (#59): the failed fsync may have covered their
+/// records, and no later fsync can prove them durable.
+#[test]
+fn failed_group_fsync_fails_waiting_writers() {
+    let scenario = FailScenario::setup();
+    let dir = tempfile::TempDir::new().unwrap();
+    let wal = std::sync::Arc::new(Wal::open(config(dir.path())).unwrap());
+    wal.append(&tick(0)).unwrap();
+
+    // The leader's fsync blocks, so the others queue behind it.
+    fail::cfg(failpoint::SEGMENT_SYNC, "pause").unwrap();
+    let writers: Vec<_> = (1..=4)
+        .map(|n| {
+            let wal = wal.clone();
+            let h = std::thread::spawn(move || wal.append(&tick(n)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            h
+        })
+        .collect();
+    fail::cfg(failpoint::SEGMENT_SYNC, "return").unwrap();
+    let results: Vec<Result<_, WalError>> =
+        writers.into_iter().map(|h| h.join().unwrap()).collect();
+    fail::remove(failpoint::SEGMENT_SYNC);
+
+    let acked: Vec<i64> = results
+        .iter()
+        .zip(1..)
+        .filter(|(r, _)| r.is_ok())
+        .map(|(_, n)| n)
+        .collect();
+    // The first writer's fsync resumes with the old action or fails; every
+    // writer after it waited on an fsync that failed.
+    assert!(acked.iter().all(|&n| n == 1), "acknowledged {acked:?}");
+    assert!(results[1..].iter().all(|r| r.is_err()));
+    assert!(wal.append(&tick(5)).is_err(), "WAL kept accepting writes");
+    drop(wal);
+
+    let wal = Wal::open(config(dir.path())).unwrap();
+    let mut all = vec![0];
+    all.extend(acked);
+    assert_acked_survive(&all, 6, &timestamps(&wal));
+    scenario.teardown();
+}

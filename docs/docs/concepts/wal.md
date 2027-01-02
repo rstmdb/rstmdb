@@ -122,7 +122,9 @@ storage:
 ```
 
 - **Durability**: Highest - no data loss on crash
-- **Performance**: Slowest - one fsync per write
+- **Performance**: Slowest - every write waits for an fsync. Concurrent
+  writes share one (group commit), so throughput grows with the number of
+  connections writing at once; a single connection pays one fsync per write
 - **Use case**: Financial data, critical state
 
 ### `every_n`
