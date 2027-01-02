@@ -21,6 +21,20 @@ pub struct ReplicationCursor {
     pub local_offset: u64,
 }
 
+/// Compaction floor for a replica's own WAL (#58): a restart resumes from
+/// the stored cursor's local record and skips the records after it, so
+/// segments from that record on stay. `None` without a cursor (the replica
+/// then resumes by sequence and needs no local record); `Some(0)`, keeping
+/// everything, when the cursor cannot be read or names no local record.
+pub fn cursor_compaction_floor(wal_dir: &Path) -> Option<u64> {
+    match ReplicationCursor::load(wal_dir) {
+        Ok(None) => None,
+        Ok(Some(c)) if c.primary_offset == 0 => None,
+        Ok(Some(c)) => Some(c.local_offset),
+        Err(_) => Some(0),
+    }
+}
+
 impl ReplicationCursor {
     pub const FILE_NAME: &'static str = "replication_cursor.json";
     const TMP_NAME: &'static str = "replication_cursor.json.tmp";

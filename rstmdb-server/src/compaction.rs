@@ -39,6 +39,10 @@ const SNAPSHOT_CHUNK: usize = 256;
 /// `ReplicationManager::compaction_floor_source`.
 pub type ReplicaFloorSource = Arc<dyn Fn() -> Option<(String, u64)> + Send + Sync>;
 
+/// Lowest offset of this node's own WAL its replication cursor still needs
+/// (replica only); see `replication::cursor::cursor_compaction_floor`.
+pub type CursorFloorSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// Persists durable state, then deletes WAL segments recovery no longer needs.
 ///
 /// Order matters for crash safety:
@@ -133,7 +137,7 @@ fn snapshot_and_compact_with(
         visited.insert(instance.id.clone());
         // Offset covered by the snapshot this instance has after this pass.
         let covered = match (store.get_snapshot_meta(&instance.id), mode) {
-            (Some(meta), SnapshotMode::Changed) if instance.last_wal_offset <= meta.wal_offset => {
+            (Some(meta), SnapshotMode::Changed) if instance.local_offset() <= meta.wal_offset => {
                 meta.wal_offset
             }
             (Some(meta), SnapshotMode::MissingOnly) => meta.wal_offset,
@@ -152,7 +156,7 @@ fn snapshot_and_compact_with(
         };
         // Recovery replays this instance's entries after `covered`; if the
         // snapshot trails memory, those entries are its only durable record.
-        if covered < instance.last_wal_offset {
+        if covered < instance.local_offset() {
             lower(covered);
         }
     }
@@ -246,6 +250,7 @@ pub struct CompactionManager {
     notify: Notify,
     compaction_gate: std::sync::OnceLock<Arc<parking_lot::Mutex<()>>>,
     replica_floor: std::sync::OnceLock<ReplicaFloorSource>,
+    cursor_floor: std::sync::OnceLock<CursorFloorSource>,
 }
 
 impl CompactionManager {
@@ -265,6 +270,7 @@ impl CompactionManager {
             notify: Notify::new(),
             compaction_gate: std::sync::OnceLock::new(),
             replica_floor: std::sync::OnceLock::new(),
+            cursor_floor: std::sync::OnceLock::new(),
         }
     }
 
@@ -272,6 +278,13 @@ impl CompactionManager {
     /// at the offset `floor` reports (primary only). Set once.
     pub fn set_replica_floor(&self, floor: ReplicaFloorSource) {
         let _ = self.replica_floor.set(floor);
+    }
+
+    /// Keeps the WAL records a replica's stored replication cursor resumes
+    /// from: every pass stops at the offset `floor` reports (replica only).
+    /// Set once.
+    pub fn set_cursor_floor(&self, floor: CursorFloorSource) {
+        let _ = self.cursor_floor.set(floor);
     }
 
     /// Shares a mutex with hot-backup staging so the two never overlap:
@@ -334,12 +347,21 @@ impl CompactionManager {
 
         let mut result = CompactionResult::default();
 
-        match snapshot_and_compact_for_replicas(
-            &self.engine,
-            &self.snapshot_store,
-            SnapshotMode::Changed,
-            self.replica_floor.get(),
-        ) {
+        let outcome = match self.cursor_floor.get() {
+            Some(floor) => snapshot_and_compact(
+                &self.engine,
+                &self.snapshot_store,
+                SnapshotMode::Changed,
+                || floor(),
+            ),
+            None => snapshot_and_compact_for_replicas(
+                &self.engine,
+                &self.snapshot_store,
+                SnapshotMode::Changed,
+                self.replica_floor.get(),
+            ),
+        };
+        match outcome {
             Ok(pass) => {
                 result.snapshots_created = pass.snapshots_created;
                 result.segments_deleted = pass.segments_deleted;
@@ -903,6 +925,164 @@ mod tests {
             .into_iter()
             .map(|(_, offset, entry)| (offset.as_u64(), entry))
             .collect()
+    }
+
+    /// A primary WAL with smaller segments than the replica's, so the same
+    /// entry has different offsets on each.
+    fn primary_wal(dir: &std::path::Path) -> WalConfig {
+        WalConfig::new(dir.join("wal"))
+            .with_segment_size(1024)
+            .with_fsync_policy(FsyncPolicy::Never)
+    }
+
+    /// Applies `primary`'s entries after offset `from` to `replica` as the
+    /// replication client does (the primary's offsets in memory, the
+    /// replica's own WAL on disk). Returns the last primary offset applied.
+    fn replicate(primary: &StateMachineEngine, replica: &StateMachineEngine, from: u64) -> u64 {
+        let mut last = from;
+        let entries = primary
+            .wal()
+            .read_from(rstmdb_wal::WalOffset::from_u64(from), None)
+            .unwrap();
+        for (_, offset, entry) in entries {
+            let offset = offset.as_u64();
+            if from > 0 && offset <= from {
+                continue;
+            }
+            replica.apply_replicated_entry(offset, entry).unwrap();
+            last = offset;
+        }
+        last
+    }
+
+    /// A replica compacts its own WAL (#58). Its instances carry the
+    /// primary's offsets in memory, but its snapshots must record offsets
+    /// in its own WAL: recovery skips the local entries up to a snapshot's
+    /// offset, so a primary offset there dropped later entries on restart.
+    #[test]
+    fn replica_compaction_then_restart_keeps_later_entries() {
+        let p_dir = tempfile::TempDir::new().unwrap();
+        let r_dir = tempfile::TempDir::new().unwrap();
+        let primary = StateMachineEngine::new(primary_wal(p_dir.path())).unwrap();
+        let replica = StateMachineEngine::new(small_wal(r_dir.path())).unwrap();
+        let store = SnapshotStore::open(r_dir.path().join("snapshots")).unwrap();
+
+        primary.put_machine("m", 1, &machine()).unwrap();
+        primary
+            .create_instance("x", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        touch(&primary, "x", 50, "before");
+        let at = replicate(&primary, &replica, 0);
+        assert_ne!(
+            replica.get_instance("x").unwrap().last_wal_offset,
+            replica.wal().latest_offset().unwrap().as_u64(),
+            "test needs primary and replica offsets to differ"
+        );
+        let pass = snapshot_and_compact(&replica, &store, SnapshotMode::Changed, || None).unwrap();
+        assert_eq!(pass.snapshots_created, 1);
+
+        touch(&primary, "x", 50, "after");
+        replicate(&primary, &replica, at);
+        let before = replica.get_instance("x").unwrap();
+        assert_eq!(before.ctx["tag"], "after");
+        drop(store);
+        drop(replica);
+        let after = reopen(r_dir.path()).get_instance("x").unwrap();
+        assert_eq!((before.state, before.ctx), (after.state, after.ctx));
+    }
+
+    /// A replica compacting after a replicated FLUSH_ALL must keep the
+    /// flush marker while its store still holds older snapshots, exactly as
+    /// the primary does: only the marker tells recovery to ignore them.
+    #[test]
+    fn replica_compaction_keeps_a_replicated_flush() {
+        let p_dir = tempfile::TempDir::new().unwrap();
+        let r_dir = tempfile::TempDir::new().unwrap();
+        let primary = StateMachineEngine::new(primary_wal(p_dir.path())).unwrap();
+        let replica = StateMachineEngine::new(small_wal(r_dir.path())).unwrap();
+        let store = SnapshotStore::open(r_dir.path().join("snapshots")).unwrap();
+
+        primary.put_machine("m", 1, &machine()).unwrap();
+        primary
+            .create_instance("x", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        touch(&primary, "x", 50, "before");
+        let at = replicate(&primary, &replica, 0);
+        snapshot_and_compact(&replica, &store, SnapshotMode::Changed, || None).unwrap();
+
+        primary.flush_all().unwrap();
+        primary.put_machine("m", 1, &machine()).unwrap();
+        primary
+            .create_instance("y", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        touch(&primary, "y", 300, "after");
+        replicate(&primary, &replica, at);
+        snapshot_and_compact(&replica, &store, SnapshotMode::Changed, || None).unwrap();
+
+        drop(store);
+        drop(replica);
+        let after = reopen(r_dir.path());
+        assert!(
+            after.get_instance("x").is_err(),
+            "flushed instance came back"
+        );
+        assert_eq!(after.get_instance("y").unwrap().ctx["tag"], "after");
+    }
+
+    /// A replica's automatic pass keeps the segment holding its stored
+    /// replication cursor's local record, and everything after it: a
+    /// restart resumes from that record (#58).
+    #[test]
+    fn replica_pass_keeps_the_cursor_record() {
+        use crate::replication::{cursor_compaction_floor, ReplicationCursor};
+
+        let p_dir = tempfile::TempDir::new().unwrap();
+        let r_dir = tempfile::TempDir::new().unwrap();
+        let primary = StateMachineEngine::new(primary_wal(p_dir.path())).unwrap();
+        let replica = Arc::new(StateMachineEngine::new(small_wal(r_dir.path())).unwrap());
+        let store = Arc::new(SnapshotStore::open(r_dir.path().join("snapshots")).unwrap());
+        primary.put_machine("m", 1, &machine()).unwrap();
+        primary
+            .create_instance("busy", "m", 1, serde_json::json!({}), None)
+            .unwrap();
+        touch(&primary, "busy", 300, "early");
+        let at = replicate(&primary, &replica, 0);
+        let (local_sequence, local_offset) = {
+            let (seq, offset, _) = replica
+                .wal()
+                .read_from(rstmdb_wal::WalOffset::from_u64(0), None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            (seq, offset.as_u64())
+        };
+        touch(&primary, "busy", 700, "late");
+        replicate(&primary, &replica, at);
+        assert!(segment_of(local_offset) > first_segment(&replica));
+
+        let wal_dir = replica.wal().dir().to_path_buf();
+        ReplicationCursor {
+            primary_offset: at,
+            local_sequence,
+            local_offset,
+        }
+        .store(&wal_dir)
+        .unwrap();
+        let mgr = CompactionManager::new(replica.clone(), store, CompactionConfig::default());
+        mgr.set_cursor_floor(Arc::new(move || cursor_compaction_floor(&wal_dir)));
+        mgr.run_once_for_test();
+        assert_eq!(first_segment(&replica), segment_of(local_offset));
+    }
+
+    /// Without a readable cursor record to resume from, a replica's pass
+    /// deletes nothing: an unreadable cursor could name any record.
+    #[test]
+    fn unreadable_cursor_keeps_the_whole_wal() {
+        use crate::replication::{cursor_compaction_floor, ReplicationCursor};
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert_eq!(cursor_compaction_floor(tmp.path()), None);
+        std::fs::write(ReplicationCursor::path(tmp.path()), b"not json").unwrap();
+        assert_eq!(cursor_compaction_floor(tmp.path()), Some(0));
     }
 
     /// Regression (#32): an instance that never changes kept the oldest

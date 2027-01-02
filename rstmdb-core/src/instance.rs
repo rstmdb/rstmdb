@@ -60,6 +60,13 @@ pub struct Instance {
     /// When the instance was soft-deleted (Unix millis); `None` while active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+
+    /// Offset of the instance's last entry in this node's own WAL, when it
+    /// differs from `last_wal_offset`: a replica keeps the primary's offsets
+    /// in memory, so clients see the same offsets on every node, but its
+    /// snapshots and recovery work on its own WAL (#58). In memory only.
+    #[serde(skip)]
+    pub local_wal_offset: Option<u64>,
 }
 
 /// Current time as Unix milliseconds.
@@ -113,6 +120,7 @@ impl Instance {
             create_idempotency_key: None,
             create_request_hash: None,
             deleted_at: None,
+            local_wal_offset: None,
         }
     }
 
@@ -128,7 +136,14 @@ impl Instance {
         self.ctx = new_ctx;
         self.last_event_id = event_id;
         self.last_wal_offset = wal_offset;
+        self.local_wal_offset = None;
         self.updated_at = now_ms();
+    }
+
+    /// Offset of the instance's last entry in this node's own WAL: what a
+    /// snapshot of it covers, and what compaction compares.
+    pub fn local_offset(&self) -> u64 {
+        self.local_wal_offset.unwrap_or(self.last_wal_offset)
     }
 
     /// Marks the instance as deleted.
@@ -154,6 +169,7 @@ impl Instance {
     pub fn soft_delete_at(&mut self, wal_offset: u64, deleted_at: i64) {
         self.instance_state = InstanceState::Deleted;
         self.last_wal_offset = wal_offset;
+        self.local_wal_offset = None;
         self.updated_at = deleted_at;
         self.deleted_at = Some(deleted_at);
     }
@@ -256,7 +272,7 @@ impl InstanceSnapshot {
             version: instance.version,
             state: instance.state.clone(),
             ctx: instance.ctx.clone(),
-            wal_offset: instance.last_wal_offset,
+            wal_offset: instance.local_offset(),
             created_at: now_ms(),
             deleted: instance.is_deleted(),
             last_event_id: instance.last_event_id.clone(),
@@ -297,6 +313,7 @@ impl InstanceSnapshot {
             } else {
                 None
             },
+            local_wal_offset: None,
         }
     }
 }

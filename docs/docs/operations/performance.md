@@ -83,7 +83,7 @@ At the end it exits non-zero, and keeps the data and server logs, if:
   produced (a write that failed during a restart may or may not have
   landed; either is accepted);
 - the replica does not catch up, or holds different instances;
-- primary or replica memory, or the primary's disk usage, is still growing:
+- memory or disk usage of the primary or the replica is still growing:
   the high-water mark of the last third of the run is more than
   `--max-growth-pct` (default 25%) above the middle third's.
 
@@ -94,19 +94,13 @@ Longer runs (hours to days) are for a machine of your own.
 
 10 minutes, 2000 writes/s, 9 restarts (same VM as above):
 
-- 1,200,219 acknowledged writes, 45 requests failed during restarts, no
+- 1,200,056 acknowledged writes, 48 requests failed during restarts, no
   acknowledged write lost, replica identical to the primary;
-- primary RSS 155 → 166 MB, replica 76 → 67 MB, primary disk 77 → 78 MB
-  (high-water, middle third → last third);
-- replica disk 290 → 437 MB.
+- high-water, middle third → last third: primary RSS 151 → 154 MB, replica
+  RSS 103 → 101 MB, primary disk 76 → 77 MB, replica disk 136 → 137 MB.
 
 ### Known limits it shows
 
-- **Replicas do not compact their WAL.** The replica's disk grows with
-  everything the primary writes, and a replica restart replays all of it.
-  Recovery streams the WAL, so memory stays flat, but time does not.
-  Rebuild a replica from a recent primary backup to reclaim its disk (see
-  [Replication](./replication.md#compaction-and-replicas)).
 - **A compaction pass costs one fsync per changed instance.** The first
   pass after many instances changed takes longest: about 1.7 s for 4,000
   and 6.3 s for 16,000 instances on the VM above. Passes run off the

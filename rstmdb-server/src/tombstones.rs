@@ -34,8 +34,8 @@ pub struct TombstoneSweeper {
 }
 
 impl TombstoneSweeper {
-    /// A sweeper that only purges memory (replica mode). `retention_secs == 0`
-    /// disables it.
+    /// A sweeper that only purges memory (see [`Self::with_snapshot_store`]
+    /// for the snapshot files too). `retention_secs == 0` disables it.
     pub fn new(engine: Arc<StateMachineEngine>, retention_secs: u64) -> Self {
         Self {
             engine,

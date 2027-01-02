@@ -555,6 +555,7 @@ impl StateMachineEngine {
                     instance.state = to_state;
                     instance.ctx = normalize_ctx(ctx).unwrap_or_else(empty_ctx);
                     instance.last_wal_offset = offset;
+                    instance.local_wal_offset = None;
                     // Mirror apply_transition: an event without an ID clears it.
                     instance.last_event_id = event_id;
                 }
@@ -575,6 +576,7 @@ impl StateMachineEngine {
                     }
                     instance.instance_state = crate::instance::InstanceState::Deleted;
                     instance.last_wal_offset = offset;
+                    instance.local_wal_offset = None;
                 }
             }
 
@@ -605,11 +607,24 @@ impl StateMachineEngine {
     ) -> Result<(u64, u64), CoreError> {
         let _write = self.write_gate.read();
         let (sequence, local_offset) = self.wal.append(&entry)?;
+        let local = local_offset.as_u64();
+        let instance_id = entry_instance_id(&entry).map(str::to_string);
+        let flush = matches!(entry, WalEntry::FlushAll { .. });
         // Use the primary's offset in memory so clients see consistent offsets
         // when reading from any node that's fully caught up. The local
         // sequence matches the primary's, so cached results keep it.
         self.replay_entry_at(sequence, primary_offset, entry)?;
-        Ok((sequence, local_offset.as_u64()))
+        // Snapshots and compaction work on this node's own WAL (#58).
+        if let Some(lock) = instance_id.and_then(|id| self.instances.get(&id)) {
+            let mut instance = lock.write();
+            if local != instance.last_wal_offset {
+                instance.local_wal_offset = Some(local);
+            }
+        }
+        if flush {
+            *self.last_flush_offset.write() = Some(local);
+        }
+        Ok((sequence, local))
     }
 
     // =========================================================================
