@@ -1,6 +1,6 @@
 //! Main WAL implementation.
 
-use crate::entry::{WalEntry, WalRecord};
+use crate::entry::{WalEntry, WalRecord, WalRecordHeader};
 use crate::error::WalError;
 use crate::segment::{Segment, SegmentId, SegmentScanner};
 use crate::{DEFAULT_SEGMENT_SIZE, RECORD_HEADER_SIZE};
@@ -658,22 +658,64 @@ impl Wal {
         limit: Option<usize>,
         mut map: impl FnMut(u64, WalOffset, Bytes) -> Result<T, WalError>,
     ) -> Result<Vec<T>, WalError> {
-        let segments = self.segments.read();
         let mut results = Vec::new();
-        let mut remaining = limit.unwrap_or(usize::MAX);
+        let limit = limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(results);
+        }
+        let scanned = self.scan_records(from, Some(limit), |header, offset, payload| {
+            results.push(map(header.sequence, offset, payload)?);
+            Ok::<bool, WalError>(results.len() < limit)
+        });
+        scanned.map(|()| results)
+    }
+
+    /// Visits every record from `from` on, in WAL order, holding one segment
+    /// in memory at a time: reading the whole log with [`Self::read_from`]
+    /// needs memory for all of it at once. Stops at the first error `visit`
+    /// returns and returns it.
+    pub fn scan_from<E: From<WalError>>(
+        &self,
+        from: WalOffset,
+        mut visit: impl FnMut(&WalRecordHeader, WalOffset, Bytes) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut failed = None;
+        let scanned = self.scan_records(from, None, |header, offset, payload| {
+            match visit(header, offset, payload) {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    failed = Some(e);
+                    Ok(false)
+                }
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        scanned.map_err(E::from)
+    }
+
+    /// Walks records from `from` while `visit` returns `Ok(true)`, reading up
+    /// to `limit` records from each segment at a time (all of it for
+    /// `None`). I/O statistics are updated when the walk succeeds.
+    fn scan_records(
+        &self,
+        from: WalOffset,
+        limit: Option<usize>,
+        mut visit: impl FnMut(&WalRecordHeader, WalOffset, Bytes) -> Result<bool, WalError>,
+    ) -> Result<(), WalError> {
+        let segments = self.segments.read();
         let mut bytes_read = 0u64;
 
-        for (&seg_id, segment) in segments.range(from.segment_id()..) {
-            if remaining == 0 {
-                break;
-            }
-
-            let mut seg = segment.lock();
-            // Only the first segment can contain records before `from`.
-            let records = if seg_id == from.segment_id() {
-                seg.read_from(from.offset(), limit.map(|_| remaining))?
-            } else {
-                seg.read_from(0, limit.map(|_| remaining))?
+        'segments: for (&seg_id, segment) in segments.range(from.segment_id()..) {
+            let records = {
+                let mut seg = segment.lock();
+                // Only the first segment can contain records before `from`.
+                if seg_id == from.segment_id() {
+                    seg.read_from(from.offset(), limit)?
+                } else {
+                    seg.read_from(0, limit)?
+                }
             };
 
             for (offset, record) in records {
@@ -681,13 +723,9 @@ impl Wal {
                 if wal_offset < from {
                     continue;
                 }
-
                 bytes_read += record.disk_size() as u64;
-                results.push(map(record.header.sequence, wal_offset, record.payload)?);
-
-                remaining -= 1;
-                if remaining == 0 {
-                    break;
+                if !visit(&record.header, wal_offset, record.payload)? {
+                    break 'segments;
                 }
             }
         }
@@ -696,8 +734,7 @@ impl Wal {
         self.stats_bytes_read
             .fetch_add(bytes_read, Ordering::Relaxed);
         self.stats_reads.fetch_add(1, Ordering::Relaxed);
-
-        Ok(results)
+        Ok(())
     }
 
     /// Closes the WAL.
@@ -1019,6 +1056,52 @@ mod tests {
             panic!("unexpected entry {:?}", read[0].2);
         };
         assert_eq!(initial_ctx["x"].as_f64(), Some(x));
+    }
+
+    /// `scan_from` visits the same records as `read_from`, in order, across
+    /// segments, and stops at the first error the visitor returns.
+    #[test]
+    fn scan_from_visits_every_record_in_order() {
+        let dir = TempDir::new().unwrap();
+        let wal = Wal::open(test_config(dir.path())).unwrap();
+        for i in 0..200 {
+            wal.append(&WalEntry::DeleteInstance {
+                instance_id: format!("i-{i}"),
+                idempotency_key: None,
+                deleted_at: Some(i),
+            })
+            .unwrap();
+        }
+        wal.append(&WalEntry::FlushAll { timestamp: 1 }).unwrap();
+        assert!(wal.segment_ids().len() > 1, "test needs several segments");
+
+        let mut seen = Vec::new();
+        wal.scan_from(WalOffset::from_u64(0), |header, offset, payload| {
+            seen.push((header.sequence, offset, header.entry_type, payload));
+            Ok::<(), WalError>(())
+        })
+        .unwrap();
+        let read = wal
+            .read_payloads_from(WalOffset::from_u64(0), None)
+            .unwrap();
+        assert_eq!(seen.len(), read.len());
+        for ((seq, off, _, payload), (rseq, roff, rpayload)) in seen.iter().zip(&read) {
+            assert_eq!((seq, off, payload), (rseq, roff, rpayload));
+        }
+        assert_eq!(seen.last().unwrap().2, crate::WalEntryType::FlushAll);
+
+        // From the middle, and stopping early.
+        let mid = read[150].1;
+        let mut n = 0;
+        let stopped = wal.scan_from(mid, |_, _, _| {
+            n += 1;
+            if n == 10 {
+                return Err(WalError::Closed);
+            }
+            Ok(())
+        });
+        assert!(stopped.is_err());
+        assert_eq!(n, 10);
     }
 
     #[test]

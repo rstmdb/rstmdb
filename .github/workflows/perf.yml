@@ -1,0 +1,104 @@
+name: Performance
+
+# Baseline throughput/latency per fsync policy on every release tag, and a
+# short soak (primary + replica, mixed load, compaction, restarts) every week.
+# Both can be run by hand. Results land in the run summary and as artifacts,
+# so numbers can be compared across releases on the same runner type.
+
+on:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "41 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "What to run"
+        type: choice
+        options: [both, baseline, soak]
+        default: both
+      baseline_secs:
+        description: "Measured seconds per baseline run"
+        type: number
+        default: 20
+      soak_minutes:
+        description: "Soak duration in minutes"
+        type: number
+        default: 15
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  baseline:
+    name: Baseline
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run != 'soak')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p rstmdb-bench --bin baseline
+      - name: Run baseline
+        # Inputs and the ref name reach the shell as environment variables,
+        # never as script text.
+        env:
+          BASELINE_SECS: ${{ inputs.baseline_secs || '20' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          target/release/baseline \
+            --duration-secs "$BASELINE_SECS" \
+            --label "GitHub Actions ubuntu-latest, $REF_NAME" \
+            --json baseline.json | tee baseline.md
+          cat baseline.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ github.ref_name }}
+          path: |
+            baseline.json
+            baseline.md
+
+  soak:
+    name: Soak
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run != 'baseline')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p rstmdb --bin rstmdb -p rstmdb-bench --bin soak
+      - name: Run soak
+        env:
+          SOAK_MINUTES: ${{ inputs.soak_minutes || '15' }}
+        run: |
+          target/release/soak \
+            --duration-mins "$SOAK_MINUTES" \
+            --data-dir soak-data \
+            --csv soak.csv | tee soak.md
+          cat soak.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ github.run_id }}
+          path: |
+            soak.csv
+            soak.md
+      - name: Upload data and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-data-${{ github.run_id }}
+          path: soak-data

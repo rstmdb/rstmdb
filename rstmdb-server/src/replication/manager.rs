@@ -103,6 +103,39 @@ pub struct ReplicationManager {
     token_validator: Option<TokenValidator>,
     /// Optional metrics for replication counters.
     metrics: Option<Arc<Metrics>>,
+    /// Where the floor registry is stored for the next start (see
+    /// [`Self::hold_floor_after_restart`]), and what was last stored there
+    /// (empty: no file), to skip rewriting an unchanged registry.
+    floor_file: std::path::PathBuf,
+    stored_floors: parking_lot::Mutex<Option<Vec<StoredFloor>>>,
+}
+
+/// Most WAL entries the tailer decodes at a time.
+const TAIL_BATCH: usize = 4096;
+
+/// Most WAL entries one catch-up pass decodes and sends.
+const CATCHUP_BATCH: usize = 4096;
+
+/// File in the WAL directory holding the replica floor registry, so a
+/// restarted primary keeps what its replicas still need.
+const FLOOR_FILE: &str = "replica_floor.json";
+
+/// Suffix of floor registry entries restored after a restart.
+const BEFORE_RESTART: &str = " (before the restart)";
+
+/// A floor registry entry as stored on disk.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StoredFloor {
+    id: String,
+    offset: u64,
+    /// Wall-clock deadline (unix ms) of a disconnected replica's entry;
+    /// `None` for a connected replica.
+    until_ms: Option<i64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredFloors {
+    floors: Vec<StoredFloor>,
 }
 
 impl ReplicationManager {
@@ -142,6 +175,7 @@ impl ReplicationManager {
             fallback_validator
         };
 
+        let floor_file = engine.wal().dir().join(FLOOR_FILE);
         let manager = Arc::new(Self {
             config,
             engine,
@@ -161,6 +195,8 @@ impl ReplicationManager {
             latest_write_ts_ms: AtomicU64::new(0),
             token_validator,
             metrics,
+            floor_file,
+            stored_floors: parking_lot::Mutex::new(None),
         });
 
         // Spawn the WAL tailer that watches for new entries and fans out
@@ -193,105 +229,114 @@ impl ReplicationManager {
 
             let mut pos = self.tail_position.lock().await;
 
-            // Read entries from the segment containing our next-to-tail offset.
-            // The filter below skips any entries strictly below `next_offset`.
-            let from_offset = WalOffset::from_u64(pos.next_offset);
-            let entries = match self.engine.wal().read_from(from_offset, None) {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::error!("WAL tailer read error: {}", e);
-                    continue;
-                }
-            };
+            // Read in batches: after a start the cursor is at the beginning
+            // of the WAL, and decoding all of it at once took several times
+            // its size in memory.
+            loop {
+                // Read entries from the segment containing our next-to-tail offset.
+                // The filter below skips any entries strictly below `next_offset`.
+                let from_offset = WalOffset::from_u64(pos.next_offset);
+                let entries = match self.engine.wal().read_from(from_offset, Some(TAIL_BATCH)) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::error!("WAL tailer read error: {}", e);
+                        break;
+                    }
+                };
+                let full_batch = entries.len() == TAIL_BATCH;
 
-            // Fan out only when replicas are connected — but ALWAYS advance the
-            // tail cursor below, even with no replicas. Otherwise the cursor
-            // would freeze at its old position and a replica that joins later
-            // (after catching up out-of-band) would trigger a full replay of all
-            // history into its bounded channel and overflow it (the H4 hazard).
-            let have_replicas = !self.replicas.is_empty();
+                // Fan out only when replicas are connected — but ALWAYS advance the
+                // tail cursor below, even with no replicas. Otherwise the cursor
+                // would freeze at its old position and a replica that joins later
+                // (after catching up out-of-band) would trigger a full replay of all
+                // history into its bounded channel and overflow it (the H4 hazard).
+                let have_replicas = !self.replicas.is_empty();
 
-            for (seq, offset, entry) in entries {
-                // Offsets within a segment are monotonic on disk (each append
-                // appends to the segment tail under segment-mutex). Sequences
-                // are NOT monotonic in disk order under concurrent writes.
-                if offset.as_u64() < pos.next_offset {
-                    continue;
-                }
-
-                if have_replicas {
-                    let now_ms = now_unix_ms();
-                    self.latest_write_ts_ms.store(now_ms, Ordering::Release);
-
-                    let msg = ReplicationMessage::ReplicateEntry {
-                        sequence: seq,
-                        offset: offset.as_u64(),
-                        entry,
-                        timestamp_ms: now_ms,
-                    };
-
-                    // Fan out to all connected replicas. If a replica's channel
-                    // is full, it can't keep up with LIVE load — disconnect it so
-                    // it reconnects and catches up from WAL. (Replicas still
-                    // catching up are NOT in this map, so they can't be hit here.)
-                    let replica_count = self.replicas.len();
-                    let mut slow_replicas: Vec<String> = Vec::new();
-                    for replica in self.replicas.iter() {
-                        use tokio::sync::mpsc::error::TrySendError;
-                        match replica.value().entry_tx.try_send(msg.clone()) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => {
-                                slow_replicas.push(replica.key().clone());
-                            }
-                            Err(TrySendError::Closed(_)) => {
-                                // Already torn down; reader/writer tasks clean up.
-                            }
-                        }
+                for (seq, offset, entry) in entries {
+                    // Offsets within a segment are monotonic on disk (each append
+                    // appends to the segment tail under segment-mutex). Sequences
+                    // are NOT monotonic in disk order under concurrent writes.
+                    if offset.as_u64() < pos.next_offset {
+                        continue;
                     }
 
-                    for replica_id in &slow_replicas {
-                        tracing::warn!(
-                            "Replica {} cannot keep up (send channel full at seq={}); \
+                    if have_replicas {
+                        let now_ms = now_unix_ms();
+                        self.latest_write_ts_ms.store(now_ms, Ordering::Release);
+
+                        let msg = ReplicationMessage::ReplicateEntry {
+                            sequence: seq,
+                            offset: offset.as_u64(),
+                            entry,
+                            timestamp_ms: now_ms,
+                        };
+
+                        // Fan out to all connected replicas. If a replica's channel
+                        // is full, it can't keep up with LIVE load — disconnect it so
+                        // it reconnects and catches up from WAL. (Replicas still
+                        // catching up are NOT in this map, so they can't be hit here.)
+                        let replica_count = self.replicas.len();
+                        let mut slow_replicas: Vec<String> = Vec::new();
+                        for replica in self.replicas.iter() {
+                            use tokio::sync::mpsc::error::TrySendError;
+                            match replica.value().entry_tx.try_send(msg.clone()) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    slow_replicas.push(replica.key().clone());
+                                }
+                                Err(TrySendError::Closed(_)) => {
+                                    // Already torn down; reader/writer tasks clean up.
+                                }
+                            }
+                        }
+
+                        for replica_id in &slow_replicas {
+                            tracing::warn!(
+                                "Replica {} cannot keep up (send channel full at seq={}); \
                              disconnecting — will catch up from WAL on reconnect",
-                            replica_id,
-                            seq,
-                        );
-                        if let Some((_, info)) = self.replicas.remove(replica_id) {
-                            let _ = info.evict_tx.send(());
+                                replica_id,
+                                seq,
+                            );
+                            if let Some((_, info)) = self.replicas.remove(replica_id) {
+                                let _ = info.evict_tx.send(());
+                            }
+                            if let Some(ref m) = self.metrics {
+                                m.replication_slow_replica_disconnects_total.inc();
+                            }
                         }
+
+                        // Publish streamed high-water marks for the sync barrier.
+                        self.latest_streamed_offset
+                            .fetch_max(offset.as_u64(), Ordering::AcqRel);
+                        self.latest_streamed_sequence
+                            .fetch_max(seq, Ordering::AcqRel);
+                        self.barrier_notify.notify_waiters();
+
                         if let Some(ref m) = self.metrics {
-                            m.replication_slow_replica_disconnects_total.inc();
+                            m.replication_entries_sent_total.inc();
+                            m.replication_connected_replicas
+                                .set(self.replicas.len() as f64);
                         }
+
+                        tracing::trace!(
+                            "Replicated WAL entry seq={} to {} replica(s) ({} dropped as slow)",
+                            seq,
+                            replica_count - slow_replicas.len(),
+                            slow_replicas.len(),
+                        );
                     }
 
-                    // Publish streamed high-water marks for the sync barrier.
-                    self.latest_streamed_offset
-                        .fetch_max(offset.as_u64(), Ordering::AcqRel);
-                    self.latest_streamed_sequence
-                        .fetch_max(seq, Ordering::AcqRel);
-                    self.barrier_notify.notify_waiters();
-
-                    if let Some(ref m) = self.metrics {
-                        m.replication_entries_sent_total.inc();
-                        m.replication_connected_replicas
-                            .set(self.replicas.len() as f64);
+                    // Always advance the tail cursor past this entry.
+                    if seq > pos.sequence {
+                        pos.sequence = seq;
                     }
-
-                    tracing::trace!(
-                        "Replicated WAL entry seq={} to {} replica(s) ({} dropped as slow)",
-                        seq,
-                        replica_count - slow_replicas.len(),
-                        slow_replicas.len(),
-                    );
+                    let next = offset.as_u64().saturating_add(1);
+                    if next > pos.next_offset {
+                        pos.next_offset = next;
+                    }
                 }
-
-                // Always advance the tail cursor past this entry.
-                if seq > pos.sequence {
-                    pos.sequence = seq;
-                }
-                let next = offset.as_u64().saturating_add(1);
-                if next > pos.next_offset {
-                    pos.next_offset = next;
+                if !full_batch {
+                    break;
                 }
             }
         }
@@ -753,10 +798,14 @@ impl ReplicationManager {
     where
         W: AsyncWrite + Unpin,
     {
+        // A replica with no cursor is filtered by sequence on every pass: a
+        // first batch may hold only entries it already has, and the cursor
+        // that batch leaves must not drop the filter for the next one.
+        let by_sequence = from_offset == 0;
         let mut cursor = from_offset;
         loop {
             let new_cursor = self
-                .send_catchup_pass(stream, last_sequence, cursor)
+                .send_catchup_pass(stream, last_sequence, cursor, by_sequence)
                 .await?;
             // No offset advance ⇒ nothing new was sent ⇒ caught up.
             if new_cursor == cursor {
@@ -767,15 +816,17 @@ impl ReplicationManager {
         Ok(cursor)
     }
 
-    /// Sends one catch-up pass: every WAL entry after `from_offset` (or, when
-    /// `from_offset == 0`, every entry after `last_sequence` — the legacy
-    /// sequence filter). Returns the highest offset sent, or `from_offset` if
-    /// nothing was sent.
+    /// Sends one catch-up pass: up to [`CATCHUP_BATCH`] WAL entries after
+    /// `from_offset`, skipping, with `by_sequence` (a replica that sent no
+    /// cursor), those up to `last_sequence` — the legacy sequence filter.
+    /// Returns the highest offset read (sent, or skipped as already on the
+    /// replica), or `from_offset` if there was nothing after it.
     async fn send_catchup_pass<W>(
         &self,
         stream: &mut W,
         last_sequence: u64,
         from_offset: u64,
+        by_sequence: bool,
     ) -> Result<u64, std::io::Error>
     where
         W: AsyncWrite + Unpin,
@@ -786,14 +837,13 @@ impl ReplicationManager {
         let mut sent = 0;
         for (seq, offset, entry) in entries {
             let o = offset.as_u64();
+            if o > max_offset {
+                max_offset = o;
+            }
             // Prefer offset filter (monotonic on disk) when we have a cursor.
             // Sequence filter is legacy-only (replica sent no offset) and
             // doesn't handle concurrent-write out-of-order sequences.
-            if from_offset > 0 {
-                if o <= from_offset {
-                    continue;
-                }
-            } else if seq <= last_sequence {
+            if (from_offset > 0 && o <= from_offset) || (by_sequence && seq <= last_sequence) {
                 continue;
             }
 
@@ -814,9 +864,6 @@ impl ReplicationManager {
             self.latest_streamed_sequence
                 .fetch_max(seq, Ordering::AcqRel);
             self.barrier_notify.notify_waiters();
-            if o > max_offset {
-                max_offset = o;
-            }
             sent += 1;
         }
 
@@ -830,8 +877,10 @@ impl ReplicationManager {
         Ok(max_offset)
     }
 
-    /// Reads every WAL entry a catch-up pass may send, and proves the read did
-    /// not start past history that compaction deleted.
+    /// Reads the next [`CATCHUP_BATCH`] WAL entries a catch-up pass may send,
+    /// and proves the read did not start past history that compaction
+    /// deleted. Bounded so a replica far behind (or a new one) does not make
+    /// the primary decode the rest of the WAL into memory at once.
     ///
     /// The start-position check runs AFTER the read, not before: a check that
     /// passes and then releases the segments lock leaves a window in which
@@ -853,7 +902,7 @@ impl ReplicationManager {
     ) -> Result<Vec<(u64, WalOffset, rstmdb_wal::WalEntry)>, std::io::Error> {
         let wal = self.engine.wal();
         let entries = wal
-            .read_from(WalOffset::from_u64(from_offset), None)
+            .read_from(WalOffset::from_u64(from_offset), Some(CATCHUP_BATCH))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         between_read_and_check();
         wal.check_replication_start(from_offset, last_sequence)
@@ -991,6 +1040,9 @@ impl ReplicationManager {
         let manager = self.clone();
         Arc::new(move || {
             let holder = manager.compaction_floor_holder();
+            // Stored before the pass deletes anything, so after a crash the
+            // stored floors are never above what was kept.
+            manager.store_floors();
             if let Some(ref m) = manager.metrics {
                 m.replication_compaction_floor_offset
                     .set(holder.as_ref().map_or(0, |(_, offset)| *offset) as f64);
@@ -1017,10 +1069,113 @@ impl ReplicationManager {
                 expires_at: None,
             },
         );
+        // A replica may connect below every stored floor (seeded from an
+        // older backup): store it before a pass can delete its segments and
+        // a restart forget them.
+        self.store_floors();
         FloorRegistration {
             manager: self.clone(),
             replica_id: replica_id.to_string(),
             retain: true,
+        }
+    }
+
+    /// Stores the floor registry for the next start (removes the file when
+    /// it is empty). Failures are logged: they only weaken the restart hold.
+    fn store_floors(&self) {
+        let now = std::time::Instant::now();
+        let now_ms = rstmdb_core::now_ms();
+        let mut floors: Vec<StoredFloor> = self
+            .replica_floors
+            .iter()
+            .map(|r| StoredFloor {
+                id: r.key().clone(),
+                offset: r.value().acked_offset.load(Ordering::Acquire),
+                until_ms: r
+                    .value()
+                    .expires_at
+                    .map(|at| now_ms + at.saturating_duration_since(now).as_millis() as i64),
+            })
+            .collect();
+        floors.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut stored = self.stored_floors.lock();
+        // Deadlines are recomputed from the monotonic clock on every call;
+        // a few milliseconds of drift is not a change worth a write.
+        let same = stored.as_ref().is_some_and(|old| {
+            old.len() == floors.len()
+                && old.iter().zip(&floors).all(|(a, b)| {
+                    a.id == b.id
+                        && a.offset == b.offset
+                        && match (a.until_ms, b.until_ms) {
+                            (Some(x), Some(y)) => (x - y).abs() < 1000,
+                            (x, y) => x == y,
+                        }
+                })
+        });
+        if same {
+            return;
+        }
+        let result = if floors.is_empty() {
+            match std::fs::remove_file(&self.floor_file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            write_floor_file(&self.floor_file, &floors)
+        };
+        match result {
+            Ok(()) => *stored = Some(floors),
+            Err(e) => tracing::warn!(
+                "Cannot store the replica floors in {}: {}; after a restart, \
+                 replicas may have to be rebuilt from a backup",
+                self.floor_file.display(),
+                e
+            ),
+        }
+    }
+
+    /// Call once at startup on a primary. Replica connections do not
+    /// survive a restart, so the floor registry (stored in the WAL directory
+    /// by every compaction pass and every replica handshake) is restored:
+    /// each replica connected before the restart is treated as disconnected
+    /// at startup and holds its position for `disconnect_retention_secs`,
+    /// and one already disconnected keeps the deadline it had. Replicas that
+    /// reconnect in time resume where they were. Nothing is held if nothing
+    /// was stored or the window is 0.
+    pub fn hold_floor_after_restart(&self) {
+        let retention = self.config.disconnect_retention();
+        if retention.is_zero() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let now_ms = rstmdb_core::now_ms();
+        for floor in read_floor_file(&self.floor_file) {
+            let expires_at = match floor.until_ms {
+                None => now + retention,
+                Some(until) if until > now_ms => {
+                    now + std::time::Duration::from_millis((until - now_ms) as u64)
+                }
+                Some(_) => continue,
+            };
+            let id = if floor.id.ends_with(BEFORE_RESTART) {
+                floor.id
+            } else {
+                format!("{}{BEFORE_RESTART}", floor.id)
+            };
+            tracing::info!(
+                "Keeping WAL from offset {} for {} for {}s",
+                floor.offset,
+                id,
+                expires_at.saturating_duration_since(now).as_secs()
+            );
+            self.replica_floors.insert(
+                id,
+                FloorEntry {
+                    acked_offset: Arc::new(AtomicU64::new(floor.offset)),
+                    expires_at: Some(expires_at),
+                },
+            );
         }
     }
 
@@ -1145,6 +1300,53 @@ fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Reads the stored floor registry; a missing or unreadable file is empty.
+fn read_floor_file(path: &std::path::Path) -> Vec<StoredFloor> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Cannot read {}: {}", path.display(), e);
+            }
+            return Vec::new();
+        }
+    };
+    match serde_json::from_slice::<StoredFloors>(&data) {
+        Ok(f) => f.floors,
+        Err(e) => {
+            tracing::warn!("Ignoring corrupt {}: {}", path.display(), e);
+            Vec::new()
+        }
+    }
+}
+
+/// Writes the floor registry atomically: temp file, fsync, rename, fsync dir.
+fn write_floor_file(path: &std::path::Path, floors: &[StoredFloor]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec(&StoredFloors {
+        floors: floors.to_vec(),
+    })
+    .map_err(std::io::Error::other)?;
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1315,6 +1517,103 @@ mod tests {
         assert_eq!(gauge(), 0, "no replica connected: gauge reads 0");
     }
 
+    /// The floor registry is stored on disk; after a restart each replica
+    /// connected before it holds its position for `disconnect_retention_secs`,
+    /// as if it had disconnected at startup. Without this a replica that
+    /// reconnected after the first compaction pass was refused with
+    /// OFFSET_TOO_OLD for good.
+    #[tokio::test]
+    async fn restart_holds_stored_floors_for_the_retention_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+
+        // Before the restart: a replica at `first + 7`, seen by a pass.
+        {
+            let mgr = manager_with_retention(engine.clone(), 1, None);
+            let _reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first + 7)));
+            let source = mgr.compaction_floor_source();
+            assert_eq!(source().map(|(_, o)| o), Some(first + 7));
+        }
+
+        let mgr = manager_with_retention(engine.clone(), 1, None);
+        mgr.hold_floor_after_restart();
+        let (holder, offset) = mgr.compaction_floor_holder().expect("restart hold");
+        assert_eq!(offset, first + 7);
+        assert!(
+            holder.starts_with("replica-a (before the restart) (disconnected, expires in "),
+            "holder {holder:?}"
+        );
+        // A new connection further ahead does not end the hold early: it may
+        // be another replica.
+        let reg = mgr.register_floor("replica-b", Arc::new(AtomicU64::new(first + 20)));
+        assert_eq!(mgr.compaction_floor(), Some(first + 7));
+
+        // After the window only the replicas connected now hold the floor.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(mgr.compaction_floor(), Some(first + 20));
+        drop(reg);
+    }
+
+    /// Restarting again does not renew the window of a replica that has not
+    /// come back: its entry keeps the deadline it got at the first restart.
+    /// Otherwise frequent restarts would hold its segments forever.
+    #[tokio::test]
+    async fn repeated_restarts_do_not_renew_the_hold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        {
+            let mgr = manager_with_retention(engine.clone(), 1, None);
+            let _reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+        }
+        {
+            let mgr = manager_with_retention(engine.clone(), 1, None);
+            mgr.hold_floor_after_restart();
+            assert_eq!(mgr.compaction_floor_source()().map(|(_, o)| o), Some(first));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mgr = manager_with_retention(engine, 1, None);
+        mgr.hold_floor_after_restart();
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    /// No replica held the floor at the last pass (the file says so, or
+    /// there is none): a restart holds nothing back.
+    #[tokio::test]
+    async fn restart_without_stored_floor_holds_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        let mgr = manager_with_retention(engine.clone(), 300, None);
+        mgr.hold_floor_after_restart();
+        assert_eq!(mgr.compaction_floor(), None);
+
+        // A replica that came and went: with no retention its floor is gone
+        // at once, and the pass that saw no floor cleared the stored one.
+        {
+            let mgr = manager_with_retention(engine.clone(), 0, None);
+            drop(mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first))));
+            let source = mgr.compaction_floor_source();
+            assert_eq!(source(), None);
+        }
+        let mgr = manager_with_retention(engine, 300, None);
+        mgr.hold_floor_after_restart();
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
+    /// With no retention window there is nothing to hold after a restart.
+    #[tokio::test]
+    async fn restart_hold_needs_a_retention_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (engine, first) = multi_segment_engine(dir.path());
+        {
+            let mgr = manager_with_retention(engine.clone(), 300, None);
+            let _reg = mgr.register_floor("replica-a", Arc::new(AtomicU64::new(first)));
+            mgr.compaction_floor_source()();
+        }
+        let mgr = manager_with_retention(engine, 0, None);
+        mgr.hold_floor_after_restart();
+        assert_eq!(mgr.compaction_floor(), None);
+    }
+
     /// A replica that disconnects keeps holding the floor at its last acked
     /// offset for `disconnect_retention_secs`, then releases it.
     #[tokio::test]
@@ -1410,6 +1709,68 @@ mod tests {
         assert_eq!(mgr.compaction_floor_holder(), None);
     }
 
+    /// Offsets of the entries a catch-up sent, decoded from the stream.
+    fn sent_offsets(out: &[u8]) -> Vec<u64> {
+        let mut decoder = Decoder::new();
+        decoder.extend(out);
+        let mut offsets = Vec::new();
+        while let Some(raw) = decoder.decode_raw().unwrap() {
+            if let ReplicationMessage::ReplicateEntry { offset, .. } =
+                serde_json::from_slice(&raw).unwrap()
+            {
+                offsets.push(offset);
+            }
+        }
+        offsets
+    }
+
+    /// Catch-up reads the WAL in batches; a replica further behind than one
+    /// batch still receives every entry once, in order, with either filter.
+    #[tokio::test]
+    async fn catchup_spans_several_batches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_config = WalConfig::new(dir.path())
+            .with_segment_size(64 * 1024)
+            .with_fsync_policy(FsyncPolicy::Never);
+        let engine = Arc::new(StateMachineEngine::new(wal_config).unwrap());
+        let total = CATCHUP_BATCH * 2 + 100;
+        for i in 0..total {
+            engine.delete_instance(&format!("missing-{i}"), None).ok();
+            engine
+                .wal()
+                .append(&rstmdb_wal::WalEntry::FlushAll {
+                    timestamp: i as i64,
+                })
+                .unwrap();
+        }
+        let all: Vec<u64> = engine
+            .wal()
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap()
+            .iter()
+            .map(|(_, o, _)| o.as_u64())
+            .collect();
+        assert_eq!(all.len(), total);
+        let mgr = manager_for(engine);
+
+        // Offset cursor: everything after the first entry.
+        let mut out = Vec::new();
+        let cursor = mgr
+            .catch_up_until_converged(&mut out, 0, all[0])
+            .await
+            .unwrap();
+        assert_eq!(sent_offsets(&out), all[1..]);
+        assert_eq!(cursor, *all.last().unwrap());
+
+        // Legacy sequence filter (no cursor): skips entries up to sequence
+        // CATCHUP_BATCH + 10, which fills more than one whole batch.
+        let mut out = Vec::new();
+        mgr.catch_up_until_converged(&mut out, (CATCHUP_BATCH + 10) as u64, 0)
+            .await
+            .unwrap();
+        assert_eq!(sent_offsets(&out), all[CATCHUP_BATCH + 10..]);
+    }
+
     #[tokio::test]
     async fn catchup_read_rechecks_position() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1420,7 +1781,7 @@ mod tests {
 
         let mgr = manager_for(engine.clone());
         let mut out: Vec<u8> = Vec::new();
-        let res = mgr.send_catchup_pass(&mut out, 1, first).await;
+        let res = mgr.send_catchup_pass(&mut out, 1, first, false).await;
         assert!(res.is_err());
         assert!(out.is_empty());
     }

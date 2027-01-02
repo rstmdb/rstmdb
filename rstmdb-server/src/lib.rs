@@ -13,6 +13,7 @@
 
 pub mod auth;
 mod backup;
+mod blocking;
 pub mod broadcast;
 pub mod compaction;
 pub mod config;

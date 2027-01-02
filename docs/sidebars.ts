@@ -52,6 +52,7 @@ const sidebars: SidebarsConfig = {
         'operations/backup-recovery',
         'operations/security',
         'operations/replication',
+        'operations/performance',
       ],
     },
     {
