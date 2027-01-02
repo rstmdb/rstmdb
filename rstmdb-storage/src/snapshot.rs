@@ -82,6 +82,14 @@ fn remove_if_exists(path: &Path) -> Result<(), StorageError> {
 /// Writes `data` to `path` atomically: temp file, fsync, rename, fsync dir.
 /// A crash leaves either the old or the new file, never a torn one.
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+    write_synced(path, data)?;
+    sync_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+    Ok(())
+}
+
+/// [`atomic_write`] without the directory fsync: the rename is durable only
+/// after the caller syncs the directory, so many files can share one sync.
+fn write_synced(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -102,7 +110,6 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    sync_dir(dir);
     Ok(())
 }
 
@@ -203,78 +210,20 @@ impl SnapshotStore {
         &self,
         snapshot: &InstanceSnapshot,
     ) -> Result<SnapshotMeta, StorageError> {
-        // Serialize snapshot
-        let data = serde_json::to_vec_pretty(snapshot)?;
-        let checksum = format!("{:08x}", crc32c::crc32c(&data));
+        let mut batch = self.batch();
+        batch.stage(snapshot)?;
+        let mut metas = batch.commit()?;
+        Ok(metas.pop().expect("one staged snapshot"))
+    }
 
-        let _guard = self.write_lock.lock();
-
-        // Never go backwards: a snapshot taken earlier but finishing later
-        // (a manual SNAPSHOT_INSTANCE racing a compaction pass) would replace
-        // state that compaction may already have dropped from the WAL.
-        if let Some(existing) = self.index.read().get(&snapshot.instance_id) {
-            if existing.wal_offset > snapshot.wal_offset {
-                tracing::debug!(
-                    "Kept snapshot {} for instance {} at WAL offset {}; refused older {} at {}",
-                    existing.snapshot_id,
-                    snapshot.instance_id,
-                    existing.wal_offset,
-                    snapshot.snapshot_id,
-                    snapshot.wal_offset
-                );
-                return Ok(existing.clone());
-            }
+    /// Starts a batch of snapshots that become visible together, at the cost
+    /// of one index write and one directory sync for the whole batch (see
+    /// [`SnapshotBatch`]).
+    pub fn batch(&self) -> SnapshotBatch<'_> {
+        SnapshotBatch {
+            store: self,
+            staged: Vec::new(),
         }
-
-        // Write snapshot file
-        let snapshot_path = self.snapshot_path(&snapshot.snapshot_id);
-        atomic_write(&snapshot_path, &data)?;
-
-        // Create metadata
-        let meta = SnapshotMeta {
-            snapshot_id: snapshot.snapshot_id.clone(),
-            instance_id: snapshot.instance_id.clone(),
-            wal_offset: snapshot.wal_offset,
-            created_at: snapshot.created_at,
-            size_bytes: data.len() as u64,
-            checksum,
-        };
-
-        // Update index; the superseded snapshot file is removed only after
-        // the new index is durable.
-        let previous = {
-            let mut index = self.index.write();
-            index.insert(snapshot.instance_id.clone(), meta.clone())
-        };
-        if let Err(e) = self.save_index() {
-            // Keep the in-memory index equal to the one on disk: compaction
-            // decides what WAL to delete from it.
-            {
-                let mut index = self.index.write();
-                match &previous {
-                    Some(prev) => index.insert(snapshot.instance_id.clone(), prev.clone()),
-                    None => index.remove(&snapshot.instance_id),
-                };
-            }
-            if previous.as_ref().map(|p| &p.snapshot_id) != Some(&meta.snapshot_id) {
-                let _ = fs::remove_file(&snapshot_path);
-            }
-            return Err(e);
-        }
-        if let Some(prev) = previous {
-            if prev.snapshot_id != meta.snapshot_id {
-                let _ = fs::remove_file(self.snapshot_path(&prev.snapshot_id));
-            }
-        }
-
-        tracing::info!(
-            "Created snapshot {} for instance {} at WAL offset {}",
-            snapshot.snapshot_id,
-            snapshot.instance_id,
-            snapshot.wal_offset
-        );
-
-        Ok(meta)
     }
 
     /// Loads a snapshot by ID.
@@ -561,6 +510,25 @@ impl SnapshotStore {
         })
     }
 
+    /// Writes a snapshot's file (fsynced, directory not synced) and returns
+    /// its metadata; does not touch the index.
+    fn write_snapshot_file(
+        &self,
+        snapshot: &InstanceSnapshot,
+    ) -> Result<SnapshotMeta, StorageError> {
+        let data = serde_json::to_vec_pretty(snapshot)?;
+        let checksum = format!("{:08x}", crc32c::crc32c(&data));
+        write_synced(&self.snapshot_path(&snapshot.snapshot_id), &data)?;
+        Ok(SnapshotMeta {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            instance_id: snapshot.instance_id.clone(),
+            wal_offset: snapshot.wal_offset,
+            created_at: snapshot.created_at,
+            size_bytes: data.len() as u64,
+            checksum,
+        })
+    }
+
     fn snapshot_path(&self, snapshot_id: &str) -> PathBuf {
         self.dir.join(format!("{}.snap", snapshot_id))
     }
@@ -568,6 +536,186 @@ impl SnapshotStore {
 
 /// True if `id` is usable as a file stem inside the store directory: not
 /// empty, not `.`/`..`, and free of path separators and NUL.
+/// Snapshots written to disk but not yet in the index: invisible to readers
+/// and to recovery until [`SnapshotBatch::commit`]. Dropping the batch
+/// without committing removes the staged files.
+///
+/// Each staged file is fsynced; commit then syncs the directory once and
+/// writes the index once. That keeps a compaction pass linear in the number
+/// of snapshots, where one index write per snapshot made it quadratic.
+pub struct SnapshotBatch<'a> {
+    store: &'a SnapshotStore,
+    staged: Vec<SnapshotMeta>,
+}
+
+impl SnapshotBatch<'_> {
+    /// Writes `snapshot` to its own file (fsynced). It is not visible until
+    /// commit.
+    pub fn stage(&mut self, snapshot: &InstanceSnapshot) -> Result<(), StorageError> {
+        let meta = self.store.write_snapshot_file(snapshot)?;
+        self.staged.push(meta);
+        Ok(())
+    }
+
+    /// Stages several snapshots, writing their files in parallel: each
+    /// needs its own fsync, and storage completes concurrent ones faster
+    /// than the same number one after another. All are staged or, on error,
+    /// none of them (files already written are removed).
+    pub fn stage_all(&mut self, snapshots: &[InstanceSnapshot]) -> Result<(), StorageError> {
+        const WRITERS: usize = 8;
+        let per = snapshots.len().div_ceil(WRITERS).max(1);
+        let store = self.store;
+        let results: Vec<Result<Vec<SnapshotMeta>, StorageError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = snapshots
+                .chunks(per)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut metas = Vec::with_capacity(part.len());
+                        for snapshot in part {
+                            match store.write_snapshot_file(snapshot) {
+                                Ok(meta) => metas.push(meta),
+                                Err(e) => {
+                                    for m in &metas {
+                                        let _ =
+                                            fs::remove_file(store.snapshot_path(&m.snapshot_id));
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Ok(metas)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("snapshot writer panicked"))
+                .collect()
+        });
+        let mut first_err = None;
+        let mut written = Vec::new();
+        for r in results {
+            match r {
+                Ok(metas) => written.extend(metas),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            for m in &written {
+                let _ = fs::remove_file(store.snapshot_path(&m.snapshot_id));
+            }
+            return Err(e);
+        }
+        self.staged.extend(written);
+        Ok(())
+    }
+
+    /// Number of staged snapshots.
+    pub fn len(&self) -> usize {
+        self.staged.len()
+    }
+
+    /// Whether nothing is staged.
+    pub fn is_empty(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    /// Makes the staged snapshots durable and visible: one directory sync,
+    /// then one index write. Returns, per staged snapshot in order, the
+    /// snapshot the index holds for that instance afterwards.
+    ///
+    /// Never goes backwards: where the store already holds a snapshot of the
+    /// instance at a higher WAL offset (a SNAPSHOT_INSTANCE that finished
+    /// first), that one is kept and the staged file removed, since compaction
+    /// may already have dropped the WAL the older one would need.
+    ///
+    /// On failure the index is left as it was and every staged file removed.
+    /// Superseded snapshot files are removed only once the new index is
+    /// durable.
+    pub fn commit(mut self) -> Result<Vec<SnapshotMeta>, StorageError> {
+        let staged = std::mem::take(&mut self.staged);
+        let store = self.store;
+        if staged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = store.write_lock.lock();
+        // The staged renames must be durable before an index refers to them.
+        sync_dir(&store.dir);
+
+        let mut results = Vec::with_capacity(staged.len());
+        let mut replaced: Vec<(String, Option<SnapshotMeta>)> = Vec::new();
+        let mut refused: Vec<String> = Vec::new();
+        {
+            let mut index = store.index.write();
+            for meta in &staged {
+                if let Some(existing) = index.get(&meta.instance_id) {
+                    if existing.wal_offset > meta.wal_offset {
+                        tracing::debug!(
+                            "Kept snapshot {} for instance {} at WAL offset {}; refused older {} at {}",
+                            existing.snapshot_id,
+                            meta.instance_id,
+                            existing.wal_offset,
+                            meta.snapshot_id,
+                            meta.wal_offset
+                        );
+                        results.push(existing.clone());
+                        refused.push(meta.snapshot_id.clone());
+                        continue;
+                    }
+                }
+                let previous = index.insert(meta.instance_id.clone(), meta.clone());
+                replaced.push((meta.instance_id.clone(), previous));
+                results.push(meta.clone());
+            }
+        }
+
+        if !replaced.is_empty() {
+            if let Err(e) = store.save_index() {
+                // Keep the in-memory index equal to the one on disk:
+                // compaction decides what WAL to delete from it.
+                {
+                    let mut index = store.index.write();
+                    for (instance_id, previous) in replaced.into_iter().rev() {
+                        match previous {
+                            Some(prev) => index.insert(instance_id, prev),
+                            None => index.remove(&instance_id),
+                        };
+                    }
+                }
+                for meta in &staged {
+                    let _ = fs::remove_file(store.snapshot_path(&meta.snapshot_id));
+                }
+                return Err(e);
+            }
+        }
+
+        for id in refused {
+            let _ = fs::remove_file(store.snapshot_path(&id));
+        }
+        for (_, previous) in replaced {
+            if let Some(prev) = previous {
+                let current = store.index.read().get(&prev.instance_id).cloned();
+                if current.is_none_or(|c| c.snapshot_id != prev.snapshot_id) {
+                    let _ = fs::remove_file(store.snapshot_path(&prev.snapshot_id));
+                }
+            }
+        }
+
+        tracing::info!("Committed {} snapshot(s)", staged.len());
+        Ok(results)
+    }
+}
+
+impl Drop for SnapshotBatch<'_> {
+    fn drop(&mut self) {
+        for meta in &self.staged {
+            let _ = fs::remove_file(self.store.snapshot_path(&meta.snapshot_id));
+        }
+    }
+}
+
 fn is_plain_file_stem(id: &str) -> bool {
     !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0'])
 }
@@ -1029,6 +1177,122 @@ mod tests {
         drop(store);
         let store = SnapshotStore::open(dir.path()).unwrap();
         assert_eq!(store.load_recovery_state().unwrap().snapshots.len(), 1);
+    }
+
+    fn snap(id: &str, instance: &str, offset: u64) -> InstanceSnapshot {
+        let i = Instance::new(instance, "order", 1, "a", json!({}), offset);
+        InstanceSnapshot::from_instance(&i, id)
+    }
+
+    fn snap_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".snap"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A compaction pass over many instances writes the index once, not once
+    /// per snapshot (which made a pass quadratic in the instance count).
+    #[test]
+    fn batch_commit_writes_the_index_once() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let before = store.index_writes();
+        let mut batch = store.batch();
+        for n in 0..10 {
+            batch
+                .stage(&snap(&format!("snap-{n}"), &format!("i-{n}"), n + 1))
+                .unwrap();
+        }
+        assert_eq!(batch.len(), 10);
+        let metas = batch.commit().unwrap();
+        assert_eq!(metas.len(), 10);
+        assert_eq!(store.index_writes() - before, 1);
+        assert_eq!(store.snapshot_count(), 10);
+        assert_eq!(
+            store.get_snapshot_meta("i-3").unwrap().snapshot_id,
+            "snap-3"
+        );
+        assert_eq!(snap_files(dir.path()).len(), 10);
+        // The index on disk has all of them.
+        let reopened = SnapshotStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.snapshot_count(), 10);
+    }
+
+    /// Staged snapshots are invisible until commit, and a batch dropped
+    /// without commit (an aborted pass) leaves no files behind.
+    #[test]
+    fn uncommitted_batch_leaves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        {
+            let mut batch = store.batch();
+            batch.stage(&snap("snap-a", "i-a", 3)).unwrap();
+            batch.stage(&snap("snap-b", "i-b", 4)).unwrap();
+            assert!(store.get_snapshot_meta("i-a").is_none());
+        }
+        assert_eq!(store.snapshot_count(), 0);
+        assert!(snap_files(dir.path()).is_empty());
+    }
+
+    /// Commit never replaces a newer snapshot (written meanwhile by
+    /// SNAPSHOT_INSTANCE) with an older staged one; it reports the kept one.
+    #[test]
+    fn batch_commit_keeps_newer_existing_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        let mut batch = store.batch();
+        batch.stage(&snap("snap-old", "i-1", 5)).unwrap();
+        batch.stage(&snap("snap-x", "i-2", 6)).unwrap();
+        store.create_snapshot(&snap("snap-new", "i-1", 9)).unwrap();
+        let metas = batch.commit().unwrap();
+        assert_eq!(metas[0].snapshot_id, "snap-new");
+        assert_eq!(metas[1].snapshot_id, "snap-x");
+        assert_eq!(store.get_snapshot_meta("i-1").unwrap().wal_offset, 9);
+        assert_eq!(snap_files(dir.path()), vec!["snap-new.snap", "snap-x.snap"]);
+    }
+
+    /// A committed snapshot replaces the instance's previous one and removes
+    /// its file, also when one batch stages the same instance twice.
+    #[test]
+    fn batch_commit_removes_superseded_files() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        store.create_snapshot(&snap("snap-1", "i-1", 1)).unwrap();
+        let mut batch = store.batch();
+        batch.stage(&snap("snap-2", "i-1", 2)).unwrap();
+        batch.stage(&snap("snap-3", "i-1", 3)).unwrap();
+        batch.commit().unwrap();
+        assert_eq!(
+            store.get_snapshot_meta("i-1").unwrap().snapshot_id,
+            "snap-3"
+        );
+        assert_eq!(snap_files(dir.path()), vec!["snap-3.snap"]);
+    }
+
+    /// A failed index write leaves the index as it was and removes every
+    /// staged file.
+    #[test]
+    fn batch_commit_rolls_back_when_index_write_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::open(dir.path()).unwrap();
+        store.create_snapshot(&snap("snap-1", "i-1", 1)).unwrap();
+        let mut batch = store.batch();
+        batch.stage(&snap("snap-2", "i-1", 2)).unwrap();
+        batch.stage(&snap("snap-3", "i-1", 3)).unwrap();
+        batch.stage(&snap("snap-4", "i-2", 4)).unwrap();
+        block_index(dir.path());
+        assert!(batch.commit().is_err());
+        assert_eq!(
+            store.get_snapshot_meta("i-1").unwrap().snapshot_id,
+            "snap-1"
+        );
+        assert!(store.get_snapshot_meta("i-2").is_none());
+        assert_eq!(snap_files(dir.path()), vec!["snap-1.snap"]);
     }
 
     /// Deleting many snapshots costs one index write, not one per snapshot.

@@ -16,5 +16,5 @@ pub mod store;
 
 pub use error::StorageError;
 pub use index::IdempotencyIndex;
-pub use snapshot::{SnapshotMeta, SnapshotPolicy, SnapshotStore};
+pub use snapshot::{SnapshotBatch, SnapshotMeta, SnapshotPolicy, SnapshotStore};
 pub use store::{CompactionResult, Storage};

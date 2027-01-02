@@ -314,12 +314,17 @@ impl StateMachineEngine {
     fn restore(&self, recovery: RecoveryState) -> Result<Option<u64>, CoreError> {
         use rstmdb_wal::WalOffset;
 
-        let entries = self.wal.read_from(WalOffset::from_u64(0), None)?;
-        let flush_offset = entries
-            .iter()
-            .rev()
-            .find(|(_, _, e)| matches!(e, WalEntry::FlushAll { .. }))
-            .map(|(_, offset, _)| offset.as_u64());
+        // The WAL is streamed twice rather than read into memory: decoded, a
+        // long log (a replica never compacts its own) needs several times its
+        // size in memory. The first pass only reads record headers.
+        let mut flush_offset = None;
+        self.wal
+            .scan_from(WalOffset::from_u64(0), |header, offset, _| {
+                if header.entry_type == rstmdb_wal::WalEntryType::FlushAll {
+                    flush_offset = Some(offset.as_u64());
+                }
+                Ok::<(), rstmdb_wal::WalError>(())
+            })?;
         // WAL head positions are end offsets, so a head captured just before
         // the flush equals F: anything at or before F predates the flush.
         let before_flush = |offset: u64| flush_offset.is_some_and(|f| offset <= f);
@@ -390,25 +395,29 @@ impl StateMachineEngine {
                 .insert(snapshot.instance_id.clone(), RwLock::new(instance));
         }
 
-        let entry_count = entries.len();
+        let mut entry_count = 0usize;
         let mut skipped = 0usize;
 
-        for (seq, offset, entry) in entries {
-            let offset = offset.as_u64();
-            if flush_offset.is_some_and(|f| offset <= f) {
-                continue;
-            }
-            if let Some(id) = entry_instance_id(&entry) {
-                if covered
-                    .get(id)
-                    .is_some_and(|&snap_offset| offset <= snap_offset)
-                {
-                    skipped += 1;
-                    continue;
+        self.wal
+            .scan_from(WalOffset::from_u64(0), |header, offset, payload| {
+                entry_count += 1;
+                let offset = offset.as_u64();
+                if flush_offset.is_some_and(|f| offset <= f) {
+                    return Ok(());
                 }
-            }
-            self.replay_entry_at(seq, offset, entry)?;
-        }
+                let entry: WalEntry =
+                    serde_json::from_slice(&payload).map_err(rstmdb_wal::WalError::from)?;
+                if let Some(id) = entry_instance_id(&entry) {
+                    if covered
+                        .get(id)
+                        .is_some_and(|&snap_offset| offset <= snap_offset)
+                    {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                }
+                self.replay_entry_at(header.sequence, offset, entry)
+            })?;
 
         if entry_count > 0 || snapshot_count > 0 || machine_count > 0 {
             tracing::info!(

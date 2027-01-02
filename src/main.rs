@@ -341,6 +341,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             metrics.clone(),
             fallback_validator,
         );
+        // Positions of the replicas connected before this start were in
+        // memory only: keep their segments for the retention window.
+        mgr.hold_floor_after_restart();
         server.set_replication_manager(mgr.clone());
         Some(mgr)
     } else {

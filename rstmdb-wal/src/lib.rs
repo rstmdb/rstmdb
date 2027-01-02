@@ -16,7 +16,9 @@ pub mod recovery;
 pub mod segment;
 pub mod wal;
 
-pub use entry::{WalEntry, WalEntryType, WalRecord, GUARD_SYNTAX_LEGACY, GUARD_SYNTAX_STRICT};
+pub use entry::{
+    WalEntry, WalEntryType, WalRecord, WalRecordHeader, GUARD_SYNTAX_LEGACY, GUARD_SYNTAX_STRICT,
+};
 pub use error::WalError;
 pub use segment::{Segment, SegmentId};
 pub use wal::{FsyncPolicy, Wal, WalConfig, WalOffset, WalReader, WalStats, WalWriter};

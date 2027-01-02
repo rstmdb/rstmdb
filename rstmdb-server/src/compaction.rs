@@ -30,6 +30,10 @@ pub struct SnapshotPass {
     pub held_back_by_replica_from: Option<u64>,
 }
 
+/// Snapshots a pass holds in memory before writing them (and syncing the
+/// WAL they cover once for all of them).
+const SNAPSHOT_CHUNK: usize = 256;
+
 /// Lowest WAL offset any connected replica still needs, with the id of the
 /// replica holding it; `None` when no replica is connected. See
 /// `ReplicationManager::compaction_floor_source`.
@@ -107,6 +111,23 @@ fn snapshot_and_compact_with(
     let mut boundary = head;
     let mut lower = |offset: u64| boundary = boundary.map(|b| b.min(offset));
 
+    // Snapshots are staged in chunks and committed together at the end: one
+    // index write and one directory sync per pass, and one WAL sync per
+    // chunk rather than per instance. Until the commit no staged snapshot is
+    // visible, so a failure anywhere leaves the store as it was.
+    let mut batch = store.batch();
+    let mut chunk: Vec<InstanceSnapshot> = Vec::with_capacity(SNAPSHOT_CHUNK);
+    let mut stage_chunk = |chunk: &mut Vec<InstanceSnapshot>| -> Result<(), StorageError> {
+        let newest = chunk.iter().map(|s| s.wal_offset).max();
+        if newest.is_some_and(|o| o >= synced_below) {
+            engine.wal().sync()?;
+            synced_below = engine.wal().latest_offset().map_or(0, |o| o.as_u64());
+        }
+        batch.stage_all(chunk)?;
+        chunk.clear();
+        Ok(())
+    };
+
     let mut visited = std::collections::HashSet::new();
     for (instance, idempotency) in engine.instances_for_snapshot() {
         visited.insert(instance.id.clone());
@@ -117,16 +138,16 @@ fn snapshot_and_compact_with(
             }
             (Some(meta), SnapshotMode::MissingOnly) => meta.wal_offset,
             _ => {
-                if instance.last_wal_offset >= synced_below {
-                    engine.wal().sync()?;
-                    synced_below = engine.wal().latest_offset().map_or(0, |o| o.as_u64());
-                }
                 let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4());
                 let snapshot = InstanceSnapshot::from_instance(&instance, snapshot_id)
                     .with_idempotency(idempotency);
-                store.create_snapshot(&snapshot)?;
+                let offset = snapshot.wal_offset;
+                chunk.push(snapshot);
+                if chunk.len() >= SNAPSHOT_CHUNK {
+                    stage_chunk(&mut chunk)?;
+                }
                 pass.snapshots_created += 1;
-                snapshot.wal_offset
+                offset
             }
         };
         // Recovery replays this instance's entries after `covered`; if the
@@ -135,6 +156,8 @@ fn snapshot_and_compact_with(
             lower(covered);
         }
     }
+    stage_chunk(&mut chunk)?;
+    batch.commit()?;
 
     // A store snapshot the scan did not visit (its id left memory, or the
     // scan raced a write that swapped the map entry) is what recovery loads
@@ -362,7 +385,9 @@ impl CompactionManager {
 
             if self.should_compact() {
                 tracing::debug!("Starting automatic compaction");
-                let result = self.run_compaction();
+                // A pass can take seconds (one fsync per snapshot): keep
+                // this worker's other tasks running meanwhile.
+                let result = crate::blocking::off_runtime(|| self.run_compaction());
                 tracing::info!(
                     "Auto-compaction complete: {} snapshots, {} segments deleted",
                     result.snapshots_created,
@@ -425,6 +450,32 @@ mod tests {
         );
         let snapshot_store = Arc::new(SnapshotStore::open(tmp.join("snapshots")).unwrap());
         CompactionManager::new(engine, snapshot_store, CompactionConfig::default())
+    }
+
+    /// A pass writes the snapshot index once however many instances it
+    /// snapshots: one write per instance made a pass quadratic, and a first
+    /// pass over a few thousand instances took minutes.
+    #[test]
+    fn pass_writes_the_snapshot_index_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = StateMachineEngine::new(small_wal(tmp.path())).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snapshots")).unwrap();
+        engine.put_machine("m", 1, &machine()).unwrap();
+        for i in 0..50 {
+            engine
+                .create_instance(&format!("i-{i}"), "m", 1, serde_json::json!({}), None)
+                .unwrap();
+        }
+        let before = store.index_writes();
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert_eq!(pass.snapshots_created, 50);
+        assert_eq!(store.index_writes() - before, 1);
+        assert_eq!(store.snapshot_count(), 50);
+
+        // A second pass with nothing changed writes nothing.
+        let pass = snapshot_and_compact(&engine, &store, SnapshotMode::Changed, || None).unwrap();
+        assert_eq!(pass.snapshots_created, 0);
+        assert_eq!(store.index_writes() - before, 1);
     }
 
     /// Regression: before durable recovery, compaction deleted WAL segments

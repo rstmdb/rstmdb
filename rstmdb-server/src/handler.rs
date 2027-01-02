@@ -450,17 +450,23 @@ impl CommandHandler {
             Operation::DeleteInstance => self.handle_delete_instance(&request.params),
             Operation::ApplyEvent => self.handle_apply_event(&request.params),
             Operation::Batch => self.handle_batch(session, &request.params),
-            Operation::SnapshotInstance => self.handle_snapshot_instance(&request.params),
+            Operation::SnapshotInstance => {
+                crate::blocking::off_runtime(|| self.handle_snapshot_instance(&request.params))
+            }
             Operation::WalRead => self.handle_wal_read(&request.params),
             Operation::WalStats => self.handle_wal_stats(),
-            Operation::Compact => self.handle_compact(&request.params),
+            Operation::Compact => {
+                crate::blocking::off_runtime(|| self.handle_compact(&request.params))
+            }
             Operation::WatchInstance => self.handle_watch_instance_cmd(session, &request.params),
             Operation::WatchAll => self.handle_watch_all_cmd(session, &request.params),
             Operation::Unwatch => self.handle_unwatch(session, &request.params),
-            Operation::BackupBegin => self.handle_backup_begin(session, &request.params),
+            Operation::BackupBegin => {
+                crate::blocking::off_runtime(|| self.handle_backup_begin(session, &request.params))
+            }
             Operation::BackupChunk => self.handle_backup_chunk(session, &request.params),
             Operation::BackupEnd => self.handle_backup_end(session, &request.params),
-            Operation::FlushAll => self.handle_flush_all(),
+            Operation::FlushAll => crate::blocking::off_runtime(|| self.handle_flush_all()),
             Operation::Replicate | Operation::ReplicateAck => Err(ServerError::InvalidRequest(
                 "replication operations are handled internally".to_string(),
             )),
@@ -3165,6 +3171,53 @@ mod tests {
         let meta = store.get_snapshot_meta("i-1").unwrap();
         assert_eq!(meta.snapshot_id, "snap-newer");
         assert_eq!(meta.wal_offset, newer.last_wal_offset);
+    }
+
+    /// Requests waiting for the compaction gate (here COMPACT, while a pass
+    /// or backup holds it) must not occupy the async workers: with every
+    /// worker of the runtime in such a request, the server stopped answering
+    /// anything until the pass ended.
+    #[test]
+    fn gated_requests_do_not_starve_the_runtime() {
+        let (_dir, _store, handler) = snapshot_fixture();
+        let handler = Arc::new(handler);
+        let gate = Arc::new(PlMutex::new(()));
+        handler.set_compaction_gate(gate.clone());
+        let held = gate.lock();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for i in 0..4 {
+            let h = handler.clone();
+            rt.spawn(async move {
+                let mut session = test_session();
+                h.handle(
+                    &mut session,
+                    &Request::new(i.to_string(), Operation::Compact),
+                );
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = handler.clone();
+        rt.spawn(async move {
+            let mut session = test_session();
+            let _ = tx.send(
+                h.handle(&mut session, &Request::new("p", Operation::Ping))
+                    .is_ok(),
+            );
+        });
+        let pinged = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        rt.shutdown_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(
+            pinged,
+            Ok(true),
+            "PING got no answer while COMPACTs waited for the gate"
+        );
     }
 
     /// SNAPSHOT_INSTANCE writes the snapshot store, so it must not run inside
