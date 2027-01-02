@@ -220,3 +220,63 @@ async fn failed_fsync_is_reported_and_refuses_later_writes() {
     let _ = run.await;
     scenario.teardown();
 }
+
+/// Under `every_write` a write waits for an fsync. Writers waiting on one
+/// must not hold the runtime's workers (#59): with every worker in such a
+/// write, the server stopped answering anything until the fsync ended, and
+/// no more writers could join the group fsync.
+#[test]
+fn writes_waiting_for_fsync_do_not_starve_the_runtime() {
+    use rstmdb_protocol::message::{Operation, Request};
+    use rstmdb_server::handler::CommandHandler;
+    use rstmdb_server::session::Session;
+
+    let scenario = FailScenario::setup();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine = open_with(
+        tmp.path(),
+        RecoveryState::default(),
+        FsyncPolicy::EveryWrite,
+    );
+    engine.put_machine("m", 1, &machine()).unwrap();
+    let handler = Arc::new(CommandHandler::new(engine));
+    let session = || Session::new("127.0.0.1:1".parse().unwrap(), false);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    fail::cfg(rstmdb_wal::failpoint::SEGMENT_SYNC, "pause").unwrap();
+    for i in 0..4 {
+        let h = handler.clone();
+        rt.spawn(async move {
+            h.handle(
+                &mut session(),
+                &Request::new(i.to_string(), Operation::CreateInstance).with_params(json!({
+                    "machine": "m",
+                    "version": 1,
+                    "instance_id": format!("i-{i}"),
+                })),
+            );
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = handler.clone();
+    rt.spawn(async move {
+        let _ = tx.send(
+            h.handle(&mut session(), &Request::new("p", Operation::Ping))
+                .is_ok(),
+        );
+    });
+    let pinged = rx.recv_timeout(std::time::Duration::from_secs(2));
+    fail::remove(rstmdb_wal::failpoint::SEGMENT_SYNC);
+    rt.shutdown_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(
+        pinged,
+        Ok(true),
+        "PING got no answer while writes waited for an fsync"
+    );
+    scenario.teardown();
+}

@@ -80,6 +80,13 @@ pub struct Segment {
     index: Vec<u64>,
 }
 
+/// Fsyncs a segment file's data (the `SEGMENT_SYNC` fail point).
+pub fn sync_file(file: &File) -> Result<(), WalError> {
+    failpoint::check(failpoint::SEGMENT_SYNC)?;
+    file.sync_data()?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<(), WalError> {
     failpoint::check(failpoint::SEGMENT_DIR_SYNC)?;
@@ -225,11 +232,22 @@ impl Segment {
     /// Syncs the segment to disk.
     pub fn sync(&mut self) -> Result<(), WalError> {
         if self.sync_pending {
-            failpoint::check(failpoint::SEGMENT_SYNC)?;
-            self.file.sync_data()?;
+            sync_file(&self.file)?;
             self.sync_pending = false;
         }
         Ok(())
+    }
+
+    /// A second handle to the segment file, for an fsync that runs without
+    /// the segment lock (group commit).
+    pub fn sync_handle(&self) -> std::io::Result<File> {
+        self.file.try_clone()
+    }
+
+    /// Records that an fsync through a [`Self::sync_handle`] covered
+    /// everything written to the segment so far.
+    pub fn mark_synced(&mut self) {
+        self.sync_pending = false;
     }
 
     /// Reads all records from the segment.

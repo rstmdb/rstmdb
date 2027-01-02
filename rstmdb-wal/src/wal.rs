@@ -147,6 +147,15 @@ pub struct Wal {
     next_sequence: AtomicU64,
     /// Writes since last fsync (for EveryN policy).
     writes_since_sync: AtomicU64,
+    /// Records appended so far; counted under `current_segment`, so a
+    /// value read under that lock covers exactly the records written.
+    appended: AtomicU64,
+    /// Every record counted in `appended` up to this value is on disk.
+    synced_through: AtomicU64,
+    /// Held by the writer running a group fsync under `every_write`, with
+    /// a second handle to the segment it last synced (see
+    /// [`Self::wait_durable`]). Taken before `current_segment`, never after.
+    group_sync: Mutex<Option<(SegmentId, std::fs::File)>>,
     /// Is the WAL closed?
     closed: AtomicBool,
     /// Set once the WAL must refuse writes until restart: the open segment
@@ -223,6 +232,9 @@ impl Wal {
             segments: RwLock::new(BTreeMap::new()),
             next_sequence: AtomicU64::new(1),
             writes_since_sync: AtomicU64::new(0),
+            appended: AtomicU64::new(0),
+            synced_through: AtomicU64::new(0),
+            group_sync: Mutex::new(None),
             closed: AtomicBool::new(false),
             detached: std::sync::OnceLock::new(),
             compacted_through: Mutex::new(crate::marker::load(&config.dir)),
@@ -466,6 +478,8 @@ impl Wal {
             }
         };
 
+        let mine = self.appended.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Update I/O statistics
         self.stats_bytes_written
             .fetch_add(record_size as u64, Ordering::Relaxed);
@@ -475,8 +489,10 @@ impl Wal {
         let writes = self.writes_since_sync.fetch_add(1, Ordering::Relaxed) + 1;
         match self.config.fsync_policy {
             FsyncPolicy::EveryWrite => {
-                self.sync_segment(segment)?;
-                self.writes_since_sync.store(0, Ordering::Relaxed);
+                // Wait for the fsync outside the segment lock, so writers
+                // that append meanwhile share the next one.
+                drop(current);
+                self.wait_durable(mine)?;
             }
             FsyncPolicy::EveryN(n) if writes >= n as u64 => {
                 self.sync_segment(segment)?;
@@ -519,6 +535,56 @@ impl Wal {
         self.detached_error().expect("latched above")
     }
 
+    /// Returns once the record counted as `mine` in `appended` is on disk
+    /// (group commit, #59). The first writer to get here runs one fsync
+    /// covering every record appended so far; writers that appended while
+    /// it ran find themselves covered, or run the next one. A failed fsync
+    /// latches the WAL, so every writer it should have covered gets the
+    /// error too.
+    fn wait_durable(&self, mine: u64) -> Result<(), WalError> {
+        if self.synced_through.load(Ordering::Acquire) >= mine {
+            return Ok(());
+        }
+        let mut handle = self.group_sync.lock();
+        if self.synced_through.load(Ordering::Acquire) >= mine {
+            return Ok(());
+        }
+        if let Some(err) = self.detached_error() {
+            return Err(err);
+        }
+        // What this fsync covers: every record written so far. Records in
+        // earlier segments were synced when the segment was sealed.
+        let (target, id, path) = {
+            let current = self.current_segment.lock();
+            let target = self.appended.load(Ordering::SeqCst);
+            let Some(segment) = current.as_ref() else {
+                self.synced_through.fetch_max(target, Ordering::Release);
+                return Ok(());
+            };
+            if handle.as_ref().map(|(id, _)| *id) != Some(segment.id()) {
+                *handle = Some((segment.id(), segment.sync_handle()?));
+            }
+            (target, segment.id(), segment.path().to_path_buf())
+        };
+        let (_, file) = handle.as_ref().expect("set above");
+        if let Err(e) = crate::segment::sync_file(file) {
+            return Err(self.latch(WalError::WriteFailed {
+                path: path.display().to_string(),
+                reason: format!("fsync failed: {e}"),
+            }));
+        }
+        self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.synced_through.fetch_max(target, Ordering::Release);
+        // Nothing written since: let rotation and `sync()` skip an fsync.
+        let mut current = self.current_segment.lock();
+        if let Some(segment) = current.as_mut() {
+            if segment.id() == id && self.appended.load(Ordering::SeqCst) == target {
+                segment.mark_synced();
+            }
+        }
+        Ok(())
+    }
+
     /// Fsyncs `segment`. A failed fsync latches the WAL closed: the kernel
     /// may already have dropped the dirty pages, so a later fsync that
     /// succeeds would not make them durable.
@@ -536,6 +602,11 @@ impl Wal {
             }));
         }
         self.stats_fsyncs.fetch_add(1, Ordering::Relaxed);
+        // Called under `current_segment` for the current segment or one
+        // being sealed (earlier ones were sealed durably): every record
+        // appended so far is on disk.
+        self.synced_through
+            .fetch_max(self.appended.load(Ordering::SeqCst), Ordering::Release);
         Ok(())
     }
 
@@ -614,6 +685,11 @@ impl Wal {
             reads: self.stats_reads.load(Ordering::Relaxed),
             fsyncs: self.stats_fsyncs.load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns the fsync policy this WAL was opened with.
+    pub fn fsync_policy(&self) -> FsyncPolicy {
+        self.config.fsync_policy
     }
 
     /// Returns the directory this WAL is stored in (`<data_dir>/wal`).
@@ -1313,6 +1389,63 @@ mod tests {
     /// `sync()` only reaches the current segment, so a segment must be
     /// synced when it is sealed at rotation: otherwise `sync()` returns Ok
     /// while earlier segments' tails are still only in the page cache.
+    /// Under `every_write`, writers that append while another one's fsync
+    /// is running are covered by the next fsync together (#59): fewer
+    /// fsyncs than writes, and every acknowledged write is read back.
+    #[test]
+    fn concurrent_every_write_appends_share_fsyncs() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 100;
+        let dir = TempDir::new().unwrap();
+        let wal = Arc::new(
+            Wal::open(
+                WalConfig::new(dir.path())
+                    .with_segment_size(64 * 1024 * 1024)
+                    .with_fsync_policy(FsyncPolicy::EveryWrite),
+            )
+            .unwrap(),
+        );
+        let start = Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let wal = wal.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    for i in 0..PER_THREAD {
+                        wal.append(&WalEntry::Checkpoint {
+                            timestamp: (t * PER_THREAD + i) as i64,
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let writes = (THREADS * PER_THREAD) as u64;
+        let stats = wal.stats();
+        assert_eq!(stats.writes, writes);
+        assert!(
+            stats.fsyncs < writes,
+            "{} fsyncs for {writes} concurrent writes: none were shared",
+            stats.fsyncs
+        );
+        let mut seen: Vec<i64> = wal
+            .read_from(WalOffset::from_u64(0), None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, e)| match e {
+                WalEntry::Checkpoint { timestamp } => timestamp,
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..writes as i64).collect::<Vec<_>>());
+    }
+
     #[test]
     fn sync_after_rotation_leaves_no_segment_unsynced() {
         for policy in [FsyncPolicy::Never, FsyncPolicy::EveryN(1000)] {
